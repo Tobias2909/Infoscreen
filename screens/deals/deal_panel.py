@@ -35,7 +35,8 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # infoscreen root
 MYDIR = os.path.dirname(os.path.abspath(__file__))
 from kiosk_common import (PAD, PANEL_W, H, TZ, UA, F, FB, FR, FL, ACC, FG, SUB, WARN,
-                          CARD, LINE, icon, ellip, wrap, new_canvas, header, finish)
+                          CARD, LINE, icon, ellip, wrap, new_canvas, header, finish,
+                          load_json, save_json, next_page)
 
 WATCH   = MYDIR + "/watchlist.json"
 IDS     = MYDIR + "/itad_ids.json"       # title -> {"id":uuid|null, "box":url}   (null id = confirmed not-found)
@@ -76,17 +77,7 @@ AKS_BASE     = {"action": "CatalogV2", "sort_field": "relevance", "sort_order": 
 
 
 # ---------- data ----------
-def _load(p, default=None):
-    try:
-        with open(p) as f: return json.load(f)
-    except Exception:
-        return default
-
-def _save(p, o):
-    try:
-        with open(p, "w") as f: json.dump(o, f)
-    except Exception:
-        pass
+_KEY = None                              # the ITAD key, read from KEYF by render()
 
 def _api(path, params, body=None):
     url = f"{API}{path}?" + urllib.parse.urlencode(params)
@@ -102,7 +93,7 @@ def _api(path, params, body=None):
 def resolve_ids(titles):
     """Fill itad_ids.json with title->{id, box}. Retries titles that errored / were never resolved;
     stores id=null for confirmed not-found so search isn't hammered for them."""
-    ids = _load(IDS, {}) or {}
+    ids = load_json(IDS, {}) or {}
     changed = False
     for t in titles:
         cur = ids.get(t)
@@ -118,13 +109,13 @@ def resolve_ids(titles):
         except Exception:
             pass                                        # leave unresolved -> retry next fetch
     if changed:
-        _save(IDS, ids)
+        save_json(IDS, ids)
     return ids
 
 def get_data(titles):
     """Return (ids, prices, status). status: 'ok' | 'stale' | 'nokey' | 'down'."""
-    ids = _load(IDS, {}) or {}
-    cache = _load(CACHE)
+    ids = load_json(IDS, {}) or {}
+    cache = load_json(CACHE)
     if cache and (time.time() - cache.get("ts", 0)) < MAX_AGE:
         return ids, cache["data"].get("prices", {}), "ok"
     if not _KEY:
@@ -136,7 +127,7 @@ def get_data(titles):
         if uuids:
             res = _api("/games/prices/v3", {"country": COUNTRY, "nondeals": "true"}, body=uuids)
             prices = {e["id"]: e for e in res}
-        _save(CACHE, {"ts": time.time(), "data": {"prices": prices}})
+        save_json(CACHE, {"ts": time.time(), "data": {"prices": prices}})
         return ids, prices, "ok"
     except Exception:
         return ids, (cache["data"].get("prices", {}) if cache else {}), ("stale" if cache else "down")
@@ -153,11 +144,11 @@ def _aks(params):
         with urllib.request.urlopen(req, timeout=30) as r:
             res = json.load(r)
     except urllib.error.HTTPError as e:
-        raise AksError("HTTP %d" % e.code)
+        raise AksError("HTTP %d" % e.code) from None
     except urllib.error.URLError:
-        raise AksError("no connection")
+        raise AksError("no connection") from None
     except ValueError:
-        raise AksError("bad response")
+        raise AksError("bad response") from None
     if not isinstance(res, dict) or "products" not in res:
         raise AksError("unexpected format")             # they changed the API -> say so, don't guess
     return res
@@ -187,7 +178,7 @@ def same_game(mine, theirs):
 def aks_resolve(titles):
     """title -> {"id":int|null, "name":str}. Pinned forever; null = no confident match (search is fuzzy,
     so a wrong pin would silently show the wrong game's price for good)."""
-    ids = _load(AKS_IDS, {}) or {}
+    ids = load_json(AKS_IDS, {}) or {}
     changed = False
     for t in titles:
         if isinstance(ids.get(t), dict):
@@ -197,7 +188,7 @@ def aks_resolve(titles):
         ids[t] = {"id": hit["id"], "name": hit["name"]} if hit else {"id": None, "name": None}
         changed = True
     if changed:
-        _save(AKS_IDS, ids)
+        save_json(AKS_IDS, ids)
     return ids
 
 def _region(name):
@@ -235,7 +226,7 @@ def aks_fetch(titles):
 
 def aks_get(titles):
     """Return (data, note). note is a user-facing warning string when the endpoint has stopped working."""
-    c = _load(AKS_CACHE, {}) or {}
+    c = load_json(AKS_CACHE, {}) or {}
     now = time.time()
     if (now - c.get("ts", 0)) >= AKS_MAX_AGE and now >= c.get("next_try", 0):
         try:
@@ -244,7 +235,7 @@ def aks_get(titles):
             c["err"], c["next_try"] = str(e), now + AKS_RETRY
         except Exception as e:
             c["err"], c["next_try"] = type(e).__name__, now + AKS_RETRY
-        _save(AKS_CACHE, c)
+        save_json(AKS_CACHE, c)
     return (c.get("data") or {}), aks_note(c, now)
 
 def aks_note(c, now):
@@ -457,8 +448,8 @@ def draw_card(img, d, cy, v):
 
 def render():
     global _KEY
-    _KEY = (_load(KEYF, {}) or {}).get("key")
-    titles = _load(WATCH, []) or []
+    _KEY = (load_json(KEYF, {}) or {}).get("key")
+    titles = load_json(WATCH, []) or []
     now = datetime.datetime.now(TZI)
 
     img, d = new_canvas()
@@ -468,7 +459,7 @@ def render():
            "CDKeys keyshop", font=F(FR, 28), fill=KEY_COL)
     d.text((PANEL_W - PAD, 130), now.strftime("%a %d %b %Y"), font=F(FR, 28), fill=SUB, anchor="ra")
 
-    if not _KEY and not _load(CACHE):
+    if not _KEY and not load_json(CACHE):
         draw_setup_screen(d); finish("deals", img, MYDIR); return
     if not titles:
         d.text((PAD, 430), "Watchlist is empty", font=F(FB, 60), fill=SUB)
@@ -484,11 +475,7 @@ def render():
     n = len(views)
     page, pages = 0, (n + PER - 1) // PER
     if n > PER:
-        try: page = int(open(PAGEF).read().strip())
-        except Exception: pass
-        page %= pages
-        try: open(PAGEF, "w").write(str((page + 1) % 100000))
-        except Exception: pass
+        page = next_page(PAGEF) % pages
     show = views[page * PER:(page + 1) * PER]
 
     cy = ROW_TOP

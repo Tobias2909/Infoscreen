@@ -15,8 +15,8 @@ Preview: WK_PNG=1 python3 screens/net/net_panel.py
 import os, sys, json, time, datetime, math
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from zoneinfo import ZoneInfo
-from kiosk_common import (W, H, PANEL_W, PAD, ACC, FG, SUB, WARN, ERR, CARD, LINE,
-                          FB, FR, F, TZ, new_canvas, header, finish, fit_font, ellip)
+from kiosk_common import (H, PANEL_W, PAD, ACC, FG, SUB, WARN, ERR, CARD, LINE,
+                          FB, FR, F, TZ, NETMON_MAX_AGE, new_canvas, header, finish, fit_font, ellip)
 
 MYDIR = os.path.dirname(os.path.abspath(__file__))
 HIST = os.path.join(MYDIR, "history.json")
@@ -147,12 +147,11 @@ def in_reboot_window(t):
     return REBOOT_FROM <= hm <= REBOOT_TO
 
 
-def gaps(samples, log, now):
+def gaps(samples, now):
     """Stretches with no probes at all -> [(start, end, kind)].
 
     kind is "reboot" for the expected nightly restart, else "nodata". Gaps come
-    from holes in the sample stream; a clean stop/start pair (systemd SIGTERM at
-    reboot) is used to tighten the edges when available.
+    from holes in the sample stream alone.
     """
     ts = sorted(s["t"] for s in samples)
     out = []
@@ -200,18 +199,22 @@ def planned_by_day(outs):
     coverage_by_day() reads netmon's aggregated `down_s`, which counts one whole
     CYCLE per down probe -- so the raw wall-clock length of the hole (58 s) would
     leave a 2 s residue behind, and the day strip draws a 6 px minimum red bar
-    for ANY non-zero downtime. Rounding up to the probe grid is EXACT, not an
+    for ANY non-zero downtime. Snapping to the probe grid is EXACT, not an
     approximation: netmon sets the outage start to the first down probe and the
-    end to the first probe that came back, so ceil(span / CYCLE) is precisely the
-    number of down probes the rollup counted (verified 60/60/90/60 s over the
-    first four nights). Deliberately no extra slack cycle -- that would also
-    swallow one genuine single-probe blip on the same day, and those SHOULD show.
+    end to the first probe that came back, so span / CYCLE is the number of down
+    probes the rollup counted, give or take the probe period's error. NEAREST,
+    not up: netmon used to run a 29.05 s period (spans like 58 s, where both
+    agree), and on an exact 30 s period one second of timestamp jitter (61 s)
+    would make ceil() count a probe that never happened. Identical on all 79
+    re-anchor holes on record. Deliberately no extra slack cycle -- that would
+    also swallow one genuine single-probe blip on the same day, and those SHOULD
+    show.
     """
     per = {}
     for o in outs:
         if not o.get("planned"):
             continue
-        secs = int(math.ceil((o["end"] - o["start"]) / float(CYCLE))) * CYCLE
+        secs = int(round((o["end"] - o["start"]) / float(CYCLE))) * CYCLE
         k = datetime.date.fromtimestamp(o["start"]).isoformat()
         per[k] = per.get(k, 0) + secs
     return per
@@ -307,7 +310,7 @@ def main():
 
     mon_start = next((e["t"] for e in log if e.get("ev") == "start"), None)
     cov = coverage_by_day(log, samples)
-    gap_list = gaps(samples, log, now)
+    gap_list = gaps(samples, now)
     live_out = measured_outages(log, now)
     planned = planned_by_day(live_out)
     boot_out = hist.get("events", [])
@@ -321,7 +324,7 @@ def main():
 
     # --- status hero (kept clear of the CPU-temp overlay band, y84-148) ------
     state = live.get("state") or "unknown"
-    stale = (now - live.get("t", 0)) > 180 if live else True
+    stale = (now - live.get("t", 0)) > NETMON_MAX_AGE if live else True   # same rule as the banner
     if stale:
         state = "unknown"
     col = GREEN if state in OK_STATES else TYPE_COL.get(state, SUB)
@@ -516,9 +519,9 @@ def main():
         d.text((PAD + CW / 2, y + 34), "collecting…", font=F(FR, 28), fill=SUB, anchor="ma")
 
     # --- recent outages -----------------------------------------------------
-    # Everything below here must stay above y=1022: finish() paints the global
-    # red "No internet connection" banner over that strip, and it would cover
-    # the footer exactly when an outage makes this screen worth reading.
+    # Everything below here must stay above y=1022: the lua overlays the global
+    # red "No internet connection" banner (banner.bgra) on that strip, and it would
+    # cover the footer exactly when an outage makes this screen worth reading.
     y = 758
     d.text((PAD, y), "Recent outages", font=F(FB, 34), fill=FG)
     # 4 rows: 5 would run into the footer at y=1000. `real` excludes the planned

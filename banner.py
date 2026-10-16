@@ -8,7 +8,8 @@ that happens to re-render gets the current value, so during a short outage the b
 appeared on the active screen and vanished as soon as you switched screens.
 
 This script only draws pixels. Visibility is the lua's job (net_watch -> overlay-add /
-overlay-remove id 2), driven by netmon's live.json.
+overlay-remove id 3, above the dim so the alert stays bright at night), driven by netmon's
+live.json.
 """
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -18,7 +19,7 @@ from kiosk_common import CROP_W, PAD, ERR, FB, F, _atomic, net_online, offline_t
 BH = 58                                  # strip height; lua overlays it at y = 1080-BH
 DIR = os.path.dirname(os.path.abspath(__file__))
 
-_, last_ok = net_online()                # reads netmon's live.json, does not ping
+_, last_ok = net_online()                # netmon's live.json; pings only if netmon is not reporting
 img = Image.new("RGB", (CROP_W, BH), (10, 12, 18))   # opaque: stays readable over any screen
 d = ImageDraw.Draw(img)
 d.line([0, 0, CROP_W, 0], fill=ERR, width=2)

@@ -4,8 +4,8 @@ DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 export INFOSCREEN_DIR="$DIR"    # kiosk.lua reads it; mpv inherits our environment
 EXITLOG="$DIR/mpv_exits.log"    # persistent (survives the nightly reboot, unlike /tmp/kiosk.log)
 # Render every configured screen once at startup so tap-switching is instant (screens defined in screens.conf).
-# Backgrounded: a slow API must not delay mpv launch; mpv paints the existing panel_*.bgra, renders refresh them.
-while IFS=: read -r key script live; do
+# Backgrounded: a slow API must not delay mpv launch; mpv paints the existing screens/*/panel.bgra, renders refresh them.
+while IFS=: read -r key script _; do
   case "$key" in ""|\#*) continue;; esac
   python3 "$DIR/$script" >/dev/null 2>&1 &
 done < "$DIR/screens.conf"

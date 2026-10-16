@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a one-line alert strip to notice_<name>.bgra. Generalised from media_error.py.
+"""Render a one-line alert strip to notice_<name>.bgra.
 
 This only draws pixels; the lua owns visibility (overlay-add / overlay-remove). Two callers:
 

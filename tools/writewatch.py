@@ -16,7 +16,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DUR = int(sys.argv[1]) if len(sys.argv) > 1 else 660
 
 paths = sorted(glob.glob(ROOT + "/screens/*/panel.bgra"))
-paths += [ROOT + "/" + f for f in ("dim.bgra", "temp.bgra", "banner.bgra", "media_error.bgra")]
+paths += [ROOT + "/" + f for f in ("dim.bgra", "temp.bgra", "banner.bgra",
+                                   "notice_media.bgra", "notice_render.bgra")]
 paths += [ROOT + "/screens/net/samples.jsonl", ROOT + "/screens/net/live.json",
           ROOT + "/screens/net/netlog.jsonl"]
 

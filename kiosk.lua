@@ -60,7 +60,8 @@ local TEMP_W, TEMP_H, TEMP_X, TEMP_Y = 364, 64, 730, 84   -- live CPU-temp badge
 -- once on every startup (self-healed by the respawn loop, but a real regression).
 local BAN_W, BAN_H = 1190, 58
 local BAN_Y = 1080 - BAN_H                                -- 1022; screens keep content above this
-local banner_shown = false
+local banner_want  = false     -- net_watch wants the banner up (the network is down)
+local banner_shown = false     -- ...and a fresh banner.bgra for it has landed
 
 -- Alert strips, both drawn by notice.py into notice_<kind>.bgra. Ids are APPEND-ONLY:
 -- panel(0) < temp(1) < dim(2) < banner(3) < media(4) < render(5). Never renumber. Anything
@@ -83,29 +84,35 @@ local function ready(path, bytes)
   local i = utils.file_info(path)
   return i ~= nil and i.is_file and i.size >= bytes
 end
+-- The ONE place that calls overlay-add: every bitmap here is packed BGRA (stride = 4*w), and
+-- every one goes through the size check above first.
+local function put(id, x, y, path, w, h)
+  if ready(path, w*h*4) then
+    mp.command_native({"overlay-add", id, x, y, path, 0, "bgra", w, h, w*4})
+  end
+end
+local function show_temp()   put(1, TEMP_X, TEMP_Y, DIR .. "/temp.bgra", TEMP_W, TEMP_H) end
+local function show_banner() put(3, 0, BAN_Y, DIR .. "/banner.bgra", BAN_W, BAN_H) end
+local function show_notice(kind)
+  local n = NOTICE[kind]
+  put(n.id, n.x, n.y, DIR .. "/notice_" .. kind .. ".bgra", n.w, n.h)
+end
 local function add_overlay()
-  local panel = DIR .. "/screens/" .. get_key() .. "/panel.bgra"
-  if ready(panel, 1190*1080*4) then
-    mp.command_native({"overlay-add", 0, 0, 0, panel, 0, "bgra", 1190, 1080, 4760})
+  put(0, 0, 0, DIR .. "/screens/" .. get_key() .. "/panel.bgra", 1190, 1080)
+  show_temp()
+  put(2, 0, 0, DIR .. "/dim.bgra", 1920, 1080)
+  if banner_shown then show_banner() end
+  for kind in pairs(NOTICE) do
+    if notice_msg[kind] then show_notice(kind) end
   end
-  local temp = DIR .. "/temp.bgra"
-  if ready(temp, TEMP_W*TEMP_H*4) then
-    mp.command_native({"overlay-add", 1, TEMP_X, TEMP_Y, temp, 0, "bgra", TEMP_W, TEMP_H, TEMP_W*4})
-  end
-  local dim = DIR .. "/dim.bgra"
-  if ready(dim, 1920*1080*4) then
-    mp.command_native({"overlay-add", 2, 0, 0, dim, 0, "bgra", 1920, 1080, 7680})
-  end
-  local ban = DIR .. "/banner.bgra"
-  if banner_shown and ready(ban, BAN_W*BAN_H*4) then
-    mp.command_native({"overlay-add", 3, 0, BAN_Y, ban, 0, "bgra", BAN_W, BAN_H, BAN_W*4})
-  end
-  for kind, n in pairs(NOTICE) do
-    local p = DIR .. "/notice_" .. kind .. ".bgra"
-    if notice_msg[kind] and ready(p, n.w*n.h*4) then
-      mp.command_native({"overlay-add", n.id, n.x, n.y, p, 0, "bgra", n.w, n.h, n.w*4})
-    end
-  end
+end
+
+-- Fire-and-forget helper run, the same way the renders run (see render() below): an mpv-tracked
+-- subprocess, no shell, and a completion callback, so whatever it drew is overlaid the moment it
+-- exists instead of after a guessed delay.
+local function spawn(args, cb)
+  mp.command_native_async({name = "subprocess", playback_only = false, args = args},
+                          function() if cb then cb() end end)
 end
 
 -- Repaint as soon as a render lands, instead of waiting for the 30 s repaint timer. Without
@@ -117,13 +124,6 @@ local function repaint_if_active(key)
 end
 
 -- ---- alert strips ----
-local function show_notice(kind)
-  local n = NOTICE[kind]
-  local p = DIR .. "/notice_" .. kind .. ".bgra"
-  if notice_msg[kind] and ready(p, n.w*n.h*4) then
-    mp.command_native({"overlay-add", n.id, n.x, n.y, p, 0, "bgra", n.w, n.h, n.w*4})
-  end
-end
 local function set_notice(kind, msg)
   if msg == notice_msg[kind] then return end     -- redraw only when the text really changes
   notice_msg[kind] = msg
@@ -132,10 +132,9 @@ local function set_notice(kind, msg)
   mp.msg.warn(kind .. " notice: " .. msg)
   local f = io.open(DIR .. "/notice_" .. kind .. ".txt", "w")  -- via file, not argv: a media
   if f then f:write(msg); f:close() end                        -- filename may contain quotes
-  mp.command_native_async(                                     -- show it from the completion
-    {name = "subprocess", playback_only = false,               -- callback, no "wait 3 s and hope"
-     args = {PY, DIR .. "/notice.py", kind, tostring(n.w), tostring(n.h)}},
-    function() show_notice(kind) end)
+  spawn({PY, DIR .. "/notice.py", kind, tostring(n.w), tostring(n.h)}, function()
+    if notice_msg[kind] then show_notice(kind) end             -- unless it cleared meanwhile
+  end)
 end
 
 -- ---- rendering ----
@@ -229,7 +228,7 @@ local function next_media()
   rescan()
   if #pool == 0 then mp.msg.error("playlist has no playable entries"); return end
   local m = pool[math.random(#pool)]
-  mp.msg.info("TAP media -> " .. m)
+  mp.msg.info("media -> " .. m)                 -- a tap, the 35 min rotation or a failed load
   mp.commandv("loadfile", DIR .. "/media/" .. m)
 end
 
@@ -346,22 +345,18 @@ rescan()                                       -- name a broken playlist entry i
 local NETLIVE = DIR .. "/screens/net/live.json"     -- written every 30 s by netmon.service
 local net_online_prev = nil
 local banner_drawn_at = 0
-local function render_banner() os.execute(PY .. " " .. DIR .. "/banner.py >/dev/null 2>&1 &") end
-local function show_banner()
-  banner_shown = true
-  local ban = DIR .. "/banner.bgra"
-  if ready(ban, BAN_W*BAN_H*4) then
-    mp.command_native({"overlay-add", 3, 0, BAN_Y, ban, 0, "bgra", BAN_W, BAN_H, BAN_W*4})
-  end
+-- (Re)draw banner.bgra and overlay it once it has landed. banner_want is re-checked in the
+-- callback: if the network came back while banner.py ran, the banner must not reappear.
+local function raise_banner()
+  banner_want = true
+  banner_drawn_at = mp.get_time()
+  spawn({PY, DIR .. "/banner.py"}, function()
+    if banner_want then banner_shown = true; show_banner() end
+  end)
 end
 local function hide_banner()
-  banner_shown = false
+  banner_want, banner_shown = false, false
   mp.command_native({"overlay-remove", 3})
-end
-local function raise_banner()
-  render_banner()                     -- backgrounded, so give it a moment before overlaying
-  banner_drawn_at = mp.get_time()
-  mp.add_timeout(3, show_banner)
 end
 local function net_watch()
   local f = io.open(NETLIVE, "r")
@@ -374,14 +369,21 @@ local function net_watch()
   if os.time() - d.t > 150 then net_online_prev = nil; return end
   local online = (d.state == "up" or d.state == "icmp_blocked")
   if net_online_prev == nil then
-    if not online then raise_banner() end          -- already offline when the kiosk started
+    -- First reading, or the first after live.json was stale. Sync the banner to it either way:
+    -- an outage that predates the kiosk shows at once, and one that ended while netmon was not
+    -- reporting comes down (that case used to leave the banner up until the next restart).
+    if not online then
+      raise_banner()
+    elseif banner_want then
+      mp.msg.info("net " .. d.state .. " (first fresh reading) -> banner off")
+      hide_banner()
+    end
   elseif net_online_prev ~= online then
     mp.msg.info("net " .. d.state .. " (online=" .. tostring(online) .. ") -> banner " ..
                 (online and "off" or "on"))
     if online then hide_banner() else raise_banner() end
   elseif not online and mp.get_time() - banner_drawn_at > 300 then
-    render_banner()                                -- refresh wording (e.g. date rollover)
-    banner_drawn_at = mp.get_time()
+    raise_banner()                                 -- refresh wording (e.g. date rollover)
   end
   net_online_prev = online
 end
@@ -393,12 +395,8 @@ mp.add_periodic_timer(30, net_watch)
 -- Cadence is 60 s, not 15 s: temp_badge.py skips the write while the whole-degree
 -- value is unchanged, but the CPU temp jitters enough that only 28% of 15 s ticks were skipped
 -- (0.39 GB/day of SD writes + 5760 python spawns/day for a number that nobody watches tick).
-local function render_temp() os.execute(PY .. " " .. DIR .. "/temp_badge.py >/dev/null 2>&1 &") end
-local function show_temp()
-  local temp = DIR .. "/temp.bgra"
-  if ready(temp, TEMP_W*TEMP_H*4) then
-    mp.command_native({"overlay-add", 1, TEMP_X, TEMP_Y, temp, 0, "bgra", TEMP_W, TEMP_H, TEMP_W*4})
-  end
-end
+-- Overlaid from the completion callback, so the badge shows THIS tick's reading; it used to
+-- re-map the file right after launching the render and so always showed the previous one.
+local function render_temp() spawn({PY, DIR .. "/temp_badge.py"}, show_temp) end
 render_temp()
-mp.add_periodic_timer(60, function() render_temp(); show_temp() end)
+mp.add_periodic_timer(60, render_temp)

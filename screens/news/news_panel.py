@@ -19,12 +19,12 @@ _VENV = os.path.join(_VENVROOT, "bin", "python3")
 if os.path.realpath(sys.prefix) != os.path.realpath(_VENVROOT) and os.path.exists(_VENV):
     os.execv(_VENV, [_VENV] + sys.argv)
 
-import json, time, calendar, re, urllib.request
+import time, calendar, re, urllib.request
 import feedparser
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # infoscreen root -> import kiosk_common
 MYDIR = os.path.dirname(os.path.abspath(__file__))  # this screen's own dir (private caches/config/output)
 from kiosk_common import (PAD, PANEL_W, UA, F, FB, FR, FG, SUB, ACC, SALMON, WARN,
-                          wrap, ellip, new_canvas, header, finish)
+                          wrap, ellip, new_canvas, header, finish, load_json, save_json, next_page)
 
 CFG   = MYDIR + "/news_feeds.json"
 PAGEF = MYDIR + "/news_page.txt"
@@ -48,27 +48,16 @@ def clean_title(t):
     return _PREFIX.sub("", (t or "").strip()).strip()
 
 
-def _load(p):
-    try:
-        with open(p) as f: return json.load(f)
-    except Exception:
-        return None
-def _save(p, o):
-    try:
-        with open(p, "w") as f: json.dump(o, f)
-    except Exception:
-        pass
-
-
 def get_feed(i, feed):
     """Return (items, status). items: [{title,link,ts,src,cat}]. Cached <=1x/hour per feed."""
     cache = f"{MYDIR}/news_cache_{i}.json"
-    c = _load(cache)
+    c = load_json(cache)
     if c and (time.time() - c.get("ts", 0)) < MAX_AGE:
         return c["items"], "ok"
     try:
         req = urllib.request.Request(feed["url"], headers={"User-Agent": UA})
-        raw = urllib.request.urlopen(req, timeout=25).read()
+        with urllib.request.urlopen(req, timeout=25) as r:
+            raw = r.read()
         fp = feedparser.parse(raw)
         items = []
         for e in fp.entries[:PER_FEED]:
@@ -79,7 +68,7 @@ def get_feed(i, feed):
             ts = calendar.timegm(tp) if tp else time.time()   # feed times are UTC struct_time
             items.append({"title": title, "link": e.get("link", ""), "ts": ts,
                           "src": feed["src"], "cat": feed["cat"]})
-        _save(cache, {"ts": time.time(), "items": items})
+        save_json(cache, {"ts": time.time(), "items": items})
         return items, "ok"
     except Exception:
         if c:
@@ -88,7 +77,7 @@ def get_feed(i, feed):
 
 
 def build_pools():
-    feeds = _load(CFG) or []
+    feeds = load_json(CFG) or []
     fresh_any = False
     pools = {c: [] for c in ORDER}
     for i, feed in enumerate(feeds):
@@ -132,17 +121,7 @@ def age(ts):
 
 def render():
     pools, fresh_any = build_pools()
-    page = 0
-    try:
-        page = int(open(PAGEF).read().strip())
-    except Exception:
-        pass
-    rows = pick(pools, page)
-    _save_txt = lambda: open(PAGEF, "w").write(str((page + 1) % 100000))
-    try:
-        _save_txt()
-    except Exception:
-        pass
+    rows = pick(pools, next_page(PAGEF))
 
     img, d = new_canvas()
     header(d, "News")

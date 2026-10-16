@@ -32,7 +32,7 @@ import icalendar, recurring_ical_events
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # infoscreen root -> import kiosk_common
 MYDIR = os.path.dirname(os.path.abspath(__file__))  # this screen's own dir (private caches/config/output)
 from kiosk_common import (PAD, PANEL_W, TZ, UA, F, FB, FR, ACC, FG, SUB, WARN, SALMON,
-                          CLOUD, LINE, ellip, new_canvas, finish)
+                          CLOUD, LINE, ellip, new_canvas, finish, load_json, save_json)
 
 CFG = MYDIR + "/calendars.json"
 TZI = ZoneInfo(TZ)
@@ -45,7 +45,7 @@ FALLBACK_FAR = 400       # only if still nothing in a month (guarantees next yea
 def load_cfg():
     """calendars.json: JSON list of {label,url,color}. Falls back to bare-URL-per-line format."""
     try:
-        raw = open(CFG).read()
+        with open(CFG) as f: raw = f.read()
     except Exception:
         return []
     raw = raw.strip()
@@ -64,22 +64,16 @@ def load_cfg():
 
 # ---- fetch (subscribe: re-read live, cached <=1x/hour) ----
 def fetch_ics(url, cache_path, max_age=3600):
-    """Return (ical_text, status). 'ok' fresh/cached-fresh, 'stale' cache after failed fetch, 'down' nothing."""
-    c = None
-    try:
-        c = json.load(open(cache_path))
-    except Exception:
-        pass
+    """Return (ical_text, status). 'ok' fresh/cached-fresh, 'stale' cache after failed fetch, 'down' nothing.
+    The cache holds the whole private calendar, so it is written owner-only like calendars.json."""
+    c = load_json(cache_path)
     if c and (time.time() - c.get("ts", 0)) < max_age:
         return c["text"], "ok"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=45) as r:
             txt = r.read().decode("utf-8", "replace")
-        try:
-            json.dump({"ts": time.time(), "text": txt}, open(cache_path, "w"))
-        except Exception:
-            pass
+        save_json(cache_path, {"ts": time.time(), "text": txt}, private=True)
         return txt, "ok"
     except Exception:
         if c:
@@ -89,17 +83,11 @@ def fetch_ics(url, cache_path, max_age=3600):
 # ---- Google Tasks (OAuth2; optional — active only if google_tasks_oauth.json exists) ----
 TASKS_OAUTH = MYDIR + "/google_tasks_oauth.json"   # {client_id, client_secret, refresh_token}
 TASKS_CACHE = MYDIR + "/tasks_cache.json"          # {ts, tasks:[{title,due}]}
-TOKEN_CACHE = MYDIR + "/tasks_token.json"          # short-lived access token
-
-def _load_json(p):
-    try:
-        return json.load(open(p))
-    except Exception:
-        return None
+TOKEN_CACHE = MYDIR + "/tasks_token.json"          # short-lived access token (owner-only)
 
 def _access_token(o):
     """Exchange the long-lived refresh_token for an access token; cache it until it expires."""
-    tc = _load_json(TOKEN_CACHE) or {}
+    tc = load_json(TOKEN_CACHE) or {}
     if tc.get("access_token") and tc.get("exp", 0) - 60 > time.time():
         return tc["access_token"]
     data = urllib.parse.urlencode({"client_id": o["client_id"], "client_secret": o["client_secret"],
@@ -108,20 +96,17 @@ def _access_token(o):
                                 timeout=30) as r:
         j = json.load(r)
     tok = j["access_token"]
-    try:
-        json.dump({"access_token": tok, "exp": time.time() + j.get("expires_in", 3500)}, open(TOKEN_CACHE, "w"))
-    except Exception:
-        pass
+    save_json(TOKEN_CACHE, {"access_token": tok, "exp": time.time() + j.get("expires_in", 3500)}, private=True)
     return tok
 
 def fetch_tasks(max_age=3600):
     """Incomplete, DATED Google Tasks as [{title, due 'YYYY-MM-DD'}], cached <=1x/hour (subscribe-style).
     Returns [] when not configured; serves cache on any error. Undated tasks are skipped (no place in a
     date-grouped view)."""
-    c = _load_json(TASKS_CACHE)
+    c = load_json(TASKS_CACHE)
     if c and (time.time() - c.get("ts", 0)) < max_age:
         return c["tasks"]
-    o = _load_json(TASKS_OAUTH)
+    o = load_json(TASKS_OAUTH)
     if not o:
         return c["tasks"] if c else []
     try:
@@ -137,10 +122,7 @@ def fetch_tasks(max_age=3600):
                 if it.get("status") == "completed" or not it.get("due"):
                     continue
                 out.append({"title": (it.get("title") or "").strip() or "(no title)", "due": it["due"][:10]})
-        try:
-            json.dump({"ts": time.time(), "tasks": out}, open(TASKS_CACHE, "w"))
-        except Exception:
-            pass
+        save_json(TASKS_CACHE, {"ts": time.time(), "tasks": out}, private=True)
         return out
     except Exception:
         return c["tasks"] if c else []
@@ -191,6 +173,12 @@ H_LABEL, H_DAY, H_EV, H_NOTE, H_FB, H_MSG, H_IND, H_EMPTY = 86, 52, 62, 50, 60, 
 TASK_COL = (176, 148, 252)   # violet — distinguishes a Google Task from a calendar event
 _RH = {"day": H_DAY, "ev": H_EV, "note": H_NOTE, "fb": H_FB, "msg": H_MSG, "empty": H_EMPTY, "over": H_DAY}
 
+def not_over(e, now):
+    """A timed event that has already ENDED is gone (a this-morning event must not linger as the
+    first "upcoming" row). With DATE bounds recurring_ical_events only returns timed events that
+    START inside the window, so in practice this only ever drops today's; the test pins that."""
+    return e["allday"] or e["end"] >= now
+
 def _task_entry(due, title, today):
     """Make a Google Task look like an all-day event dict, flagged as a task."""
     e = {"start": datetime.datetime.combine(due, datetime.time.min, TZI),
@@ -205,8 +193,7 @@ def band_rows(cals, status, now, tasks=None):
     if not cals and not tasks:
         return [("msg", "feed unreachable" if status == "down" else "no calendar")]
     today = now.date()
-    near = expand_multi(cals, today, DAYS)
-    near = [e for e in near if not (not e["allday"] and e["start"].date() == today and e["end"] < now)]
+    near = [e for e in expand_multi(cals, today, DAYS) if not_over(e, now)]
 
     # merge Google Tasks: overdue (any past date) pinned on top, dated-in-window tasks into the day groups
     overdue = []
@@ -230,7 +217,9 @@ def band_rows(cals, status, now, tasks=None):
     if near:
         cur = None
         for e in near:
-            dloc = e["start"].date()
+            # an all-day event still RUNNING from an earlier day (a trip, a holiday) belongs
+            # under Today, not under a header with its long-gone start date above Today
+            dloc = max(e["start"].date(), today)
             if dloc != cur:
                 cur = dloc
                 delta = (dloc - today).days
@@ -241,7 +230,7 @@ def band_rows(cals, status, now, tasks=None):
         wide = expand_multi(cals, today, FALLBACK_NEAR)
         if len(wide) < 3:
             wide = expand_multi(cals, today, FALLBACK_FAR)
-        wide = [e for e in wide if not (not e["allday"] and e["start"].date() == today and e["end"] < now)]
+        wide = [e for e in wide if not_over(e, now)]
         if wide:
             rows.append(("note", "No events in next 3 days · upcoming:"))
             rows += [("fb", e) for e in wide[:3]]
@@ -316,10 +305,9 @@ def draw_band(d, top, height, label, color, rows, status):
 def render():
     now = datetime.datetime.now(TZI)
     img, d = new_canvas()
-    # header: title + current date (left), CPU temp (right)
+    # header: title + current date (the CPU temp top-right is the lua's overlay)
     d.text((PAD, 66), "Calendar", font=F(FB, 70), fill=FG)
     d.text((PAD, 152), now.strftime("%A, %d %B %Y"), font=F(FR, 40), fill=ACC)
-    # CPU temp is a live OSD overlay drawn by the lua (consistent across screens), not baked here.
 
     feeds = load_cfg()[:2]   # panel fits two bands
     if not feeds:
@@ -366,4 +354,5 @@ def render():
 
     finish("cal", img, MYDIR)
 
-render()
+if __name__ == "__main__":       # guarded so test_band_rows.py can import the row logic without drawing
+    render()

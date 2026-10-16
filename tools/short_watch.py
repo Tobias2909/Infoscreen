@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Watch the .bgra files mpv mmaps and report any moment the VISIBLE file is shorter
-than the byte count mpv's overlay-add maps (offset + h*stride). A short file = SIGBUS."""
-import os, sys, time
+than the byte count mpv's overlay-add maps (offset + h*stride). A short file = SIGBUS.
+
+  python3 tools/short_watch.py [seconds]
+"""
+import glob, os, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WATCH = {
-    ROOT + "/dim.bgra": 1920 * 1080 * 4,
-    ROOT + "/temp.bgra": 364 * 64 * 4,
-}
-for k in ("weather", "salmon", "cal", "news", "pihole", "releases", "deals", "net"):
-    WATCH[f"{ROOT}/screens/{k}/panel.bgra"] = 1190 * 1080 * 4
+WATCH = {f: 1190 * 1080 * 4 for f in glob.glob(ROOT + "/screens/*/panel.bgra")}
+WATCH[ROOT + "/dim.bgra"] = 1920 * 1080 * 4
+WATCH[ROOT + "/temp.bgra"] = 364 * 64 * 4
+# the alert strips only exist once they have been shown, so watch them only if they do
+for name, size in (("banner", 1190 * 58), ("notice_media", 730 * 58), ("notice_render", 1190 * 44)):
+    if os.path.exists(f"{ROOT}/{name}.bgra"):
+        WATCH[f"{ROOT}/{name}.bgra"] = size * 4
 
 dur = float(sys.argv[1]) if len(sys.argv) > 1 else 45.0
 t0 = time.monotonic()

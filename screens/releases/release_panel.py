@@ -3,7 +3,7 @@
 
 Source: countdowns.json (you edit it) = [{title, date, cover}]
   date : "YYYY-MM-DD" exact -> day/hour countdown
-         "YYYY-MM" / "YYYY-Qn" / "YYYY" -> approximate ("~ Sep 2026")
+         "YYYY-MM" / "YYYY-Qn" / "Winter 2026" / "YYYY" -> approximate ("~ Sep 2026")
          "TBA" (or empty) -> "To be announced", sorts last
   cover: image URL (SteamGridDB grid = 600x900 / 2:3 works perfectly). Optional; blank -> placeholder.
 
@@ -18,8 +18,9 @@ from PIL import Image, ImageDraw
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # infoscreen root -> import kiosk_common
 MYDIR = os.path.dirname(os.path.abspath(__file__))  # this screen's own dir (private caches/config/output)
-from kiosk_common import (PAD, PANEL_W, TZ, F, FB, FR, ACC, FG, SUB, SALMON, WARN,
-                          CARD, LINE, icon, wrap, ellip, fit_font, new_canvas, header, finish)
+from kiosk_common import (PAD, PANEL_W, TZ, F, FB, FR, ACC, FG, SUB,
+                          CARD, LINE, icon, wrap, ellip, fit_font, new_canvas, header, finish,
+                          load_json, next_page)
 
 CFG   = MYDIR + "/countdowns.json"
 PAGEF = MYDIR + "/releases_page.txt"        # rotating page for the "Also coming" list (like news_page.txt)
@@ -81,14 +82,6 @@ def classify(item, now):
     return {"sort": math.inf, "status": "tba", "date": ds, "rd": None}   # unknown -> treat as TBA
 
 
-def _load_cfg():
-    import json
-    try:
-        with open(CFG) as f: return json.load(f)
-    except Exception:
-        return []
-
-
 def paste_cover(img, pil, x, y, w, h):
     c = pil.convert("RGBA").resize((w, h))
     mask = Image.new("L", (w, h), 0)
@@ -110,7 +103,7 @@ def short_count(c):
 def render():
     now = datetime.datetime.now(TZI)
     items = []
-    for it in _load_cfg():
+    for it in load_json(CFG) or []:
         c = classify(it, now)
         if c.get("hidden"):
             continue
@@ -190,14 +183,9 @@ def render():
         PER, ROWH, CHIPW = 4, 76, 122      # show 4/page; page cycles through ALL entries across renders (like news)
         n = len(rest)
         if n > PER:
-            page = 0
-            try: page = int(open(PAGEF).read().strip())
-            except Exception: pass
             pages = (n + PER - 1) // PER
-            page %= pages
+            page = next_page(PAGEF) % pages
             show = rest[page*PER:(page+1)*PER]
-            try: open(PAGEF, "w").write(str((page + 1) % 100000))
-            except Exception: pass
         else:
             show = rest
         tx = fx + CHIPW + 22

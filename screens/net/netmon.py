@@ -38,7 +38,7 @@ On top of reporting, a watchdog reacts to one specific failure the upstream netw
 (see the WD_* block below): a confirmed outage that the link layer hides, which
 only a fresh DHCP lease clears.
 """
-import json, os, re, socket, struct, subprocess, sys, time, signal, random, fcntl
+import json, os, re, socket, struct, subprocess, time, signal, random, fcntl
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 NETLOG = os.path.join(DIR, "netlog.jsonl")
@@ -383,11 +383,16 @@ def main():
                     "pub": m["pub"], "dns": m["dns"], "cycle": CYCLE,
                     "boot_t": boot_t, "boot_id": boot_id})
 
-        slept = time.time() - t0
-        for _ in range(int(max(0.0, CYCLE - slept))):
-            if not running:
+        # Sleep to t0 + CYCLE, in steps of at most 1 s so a SIGTERM is honoured quickly. This
+        # used to sleep int(CYCLE - elapsed) whole seconds, dropping the fraction every cycle:
+        # the real period was 29.05 s (124 probes an hour, not 120), so every per-probe CYCLE
+        # credit below (down_s, and the panel's coverage) ran 3 % high.
+        deadline = t0 + CYCLE
+        while running:
+            left = deadline - time.time()
+            if left <= 0:
                 break
-            time.sleep(1)
+            time.sleep(min(1.0, left))
 
     # graceful stop (systemd SIGTERM, incl. the nightly 05:00 reboot) so the
     # panel can render the gap as planned downtime rather than an outage

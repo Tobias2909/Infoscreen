@@ -3,7 +3,8 @@
 
 Pi-hole v6 REST API (the container is network_mode:host, so it answers on 127.0.0.1/api).
 Auth: POST password -> session SID (cached in pihole_sid.json until it expires; re-auth on 401).
-Credentials in pihole_api.json {"base","password"} (chmod 600 — the FTLCONF web password).
+Credentials in pihole_api.json {"base","password"} (chmod 600 — the FTLCONF web password). The SID is
+as good as that password while it lives, so pihole_sid.json is written owner-only too.
 
 Draws: donut (blocked/cached/forwarded split) with big %blocked in center, queries/blocked hero,
 a color-matched legend, a 24h stacked query chart, 4 device-neutral tiles (clients / blocklist /
@@ -15,8 +16,8 @@ import json, time, urllib.request, urllib.error
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # infoscreen root -> import kiosk_common
 MYDIR = os.path.dirname(os.path.abspath(__file__))  # this screen's own dir (private caches/config/output)
-from kiosk_common import (PAD, PANEL_W, F, FB, FR, ACC, FG, SUB, SALMON, ERR, WARN,
-                          CARD, LINE, fit_font, ellip, new_canvas, header, finish)
+from kiosk_common import (PAD, PANEL_W, F, FB, FR, ACC, FG, SUB, WARN,
+                          CARD, LINE, fit_font, new_canvas, header, finish, load_json, save_json)
 
 CFG   = MYDIR + "/pihole_api.json"
 SIDF  = MYDIR + "/pihole_sid.json"
@@ -27,21 +28,9 @@ BLOCK = (255, 95, 86)            # blocked (red)
 FWD   = ACC                      # forwarded (blue)
 
 
-def _load(p):
-    try:
-        with open(p) as f: return json.load(f)
-    except Exception:
-        return None
-def _save(p, o):
-    try:
-        with open(p, "w") as f: json.dump(o, f)
-    except Exception:
-        pass
-
-
 def _sid(cfg, force=False):
     if not force:
-        s = _load(SIDF)
+        s = load_json(SIDF)
         if s and s.get("expires", 0) > time.time() + 5:
             return s["sid"]
     req = urllib.request.Request(cfg["base"] + "/auth",
@@ -51,7 +40,7 @@ def _sid(cfg, force=False):
         sess = json.load(r).get("session", {})
     if not sess.get("valid"):
         raise RuntimeError("pihole auth invalid")
-    _save(SIDF, {"sid": sess["sid"], "expires": time.time() + sess.get("validity", 1800)})
+    save_json(SIDF, {"sid": sess["sid"], "expires": time.time() + sess.get("validity", 1800)}, private=True)
     return sess["sid"]
 
 def _api(cfg, path):
@@ -69,7 +58,7 @@ def _api(cfg, path):
 
 def fetch():
     """Return (data, status): 'ok' live, 'stale' cache after failure, 'down' no data at all."""
-    cfg = _load(CFG)
+    cfg = load_json(CFG)
     if not cfg:
         return None, "down"
     try:
@@ -79,10 +68,10 @@ def fetch():
             "history": _api(cfg, "/history"),
             "version": _api(cfg, "/info/version"),
         }
-        _save(CACHE, {"ts": time.time(), "data": d})
+        save_json(CACHE, {"ts": time.time(), "data": d})
         return d, "ok"
     except Exception:
-        c = _load(CACHE)
+        c = load_json(CACHE)
         if c:
             return c["data"], "stale"
         return None, "down"

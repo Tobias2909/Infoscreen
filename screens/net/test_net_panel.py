@@ -6,7 +6,7 @@
 
 Renders to /tmp only -- np.finish is replaced so the live panel.bgra is untouched.
 """
-import sys, os, time, datetime, json
+import sys, os, time, datetime
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, ROOT + "/screens/net")
@@ -33,7 +33,7 @@ cases = [
 ]
 ok = True
 for name, smp, want in cases:
-    g = np.gaps(smp, [], smp[-1]["t"] + 30)
+    g = np.gaps(smp, smp[-1]["t"] + 30)
     got = g[0][2] if g else "none"
     flag = "OK " if got == want else "FAIL"
     if got != want:
@@ -62,7 +62,8 @@ day = datetime.date.fromtimestamp(t0 + 15).isoformat()
 # hole spans 60 s (first down probe -> first probe back) = 2 down probes = 60 s
 # of rollup downtime. No slack cycle: a real 1-probe blip the same day must survive.
 print(("OK  " if pd == {day: 60} else "FAIL") + "  planned seconds   want={%s: 60} got=%s" % (day, pd))
-print("planned classification:", "PASS" if flags == want and pd == {day: 60} else "FAIL")
+pok = flags == want and pd == {day: 60}
+print("planned classification:", "PASS" if pok else "FAIL")
 
 # ---------- 1c. hero streak: "since last outage" vs "in this state" ----------
 # streak_line takes the ALREADY planned-filtered list (main passes `real`), so
@@ -146,7 +147,6 @@ while t < now:
 
 _real_jlines = np.jlines
 np.jlines = lambda p, since=None: (smp if p == np.SAMPLES else _real_jlines(p, since))
-kc.net_online = lambda ttl=180: (False, now - 3600)   # report offline (see fake_finish)
 
 
 def fake_finish(key, img, outdir):
@@ -165,3 +165,7 @@ def fake_finish(key, img, outdir):
 np.finish = fake_finish
 np.main()
 print("rendered /tmp/net_test.png")
+
+# Exit non-zero on any FAIL above, so a script (or a quick `&& echo ok`) can tell. It used to
+# print FAIL and still exit 0.
+sys.exit(0 if ok and pok and sok and tok and inv else 1)

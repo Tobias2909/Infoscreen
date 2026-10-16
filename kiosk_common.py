@@ -14,13 +14,13 @@ ADDING A SCREEN (see screens/salmon/ as the template):
 
 Everything here is stdlib + Pillow only. Keep per-render cost low: this can run once/minute.
 """
-import json, datetime, os, sys, time, hashlib, math, subprocess, fcntl, signal
+import io, json, datetime, os, sys, time, hashlib, subprocess, fcntl, signal
 from zoneinfo import ZoneInfo
 from PIL import Image, ImageDraw, ImageFont
 
 # ---- one render at a time per script (import-time side effect, on purpose) ----
 # A tap storm used to stack several instances of the SAME screen script (tap-arrival render +
-# the per-screen interval refresh + the 600 s sweep + kiosk.sh's boot burst). Two concurrent
+# the per-screen interval refresh + kiosk.sh's boot burst). Two concurrent
 # writers of one .bgra is exactly what produced the "Bus error" crashes -- see _atomic().
 # This lock is the upstream half of that fix: the second instance exits instead of racing.
 # INFOSCREEN_NOLOCK=1 opts out (only for debugging two renders side by side).
@@ -74,37 +74,45 @@ def F(path, size):
 ACC=(127,209,255); FG=(238,242,248); SUB=(150,163,180); CLOUD=(176,186,200)
 WARN=(255,180,70); ERR=(255,70,70); SALMON=(255,140,50); CARD=(26,31,42); LINE=(42,48,60)
 
-# ---- system ----
-def pitemp():
-    try:
-        o = subprocess.check_output(["/usr/bin/vcgencmd","measure_temp"], timeout=4).decode()
-        return round(float(o.split("=")[1].split("'")[0]))
-    except Exception:
-        return None
-
-
 # ---- json cache / fetch ----
-def _load(p):
+def load_json(p, default=None):
     try:
         with open(p) as f: return json.load(f)
     except Exception:
-        return None
-def _save(p, o):
+        return default
+def save_json(p, o, private=False):
+    """Atomic, and best effort: a cache that cannot be written just means a refetch next time.
+    private=True keeps the file owner-only, for anything that is a credential (an OAuth access
+    token, a Pi-hole session id) or personal (calendar text) -- the files those are derived from
+    are chmod 600 already, and a derived copy must not be easier to read than its source."""
     try:
-        with open(p, "w") as f: json.dump(o, f)
+        _atomic(p, json.dumps(o).encode(), private=private)
     except Exception:
         pass
+def next_page(path):
+    """Persisted render counter for the paging screens: returns this render's number and stores
+    the next one, so every render shows the following page. The caller takes it modulo its page
+    count."""
+    try:
+        with open(path) as f: n = int(f.read().strip())
+    except (OSError, ValueError):
+        n = 0
+    try:
+        _atomic(path, b"%d\n" % ((n + 1) % 100000))
+    except OSError:
+        pass
+    return n
 def http_json(url, cache_path, max_age=540, headers=None):
     """Return (data, status). status: 'ok' fresh|cached-fresh, 'stale' cache after a failed fetch, 'down' no data.
     Serves cache younger than max_age WITHOUT a network hit -> cheap frequent re-renders (live countdowns)."""
-    c = _load(cache_path)
+    c = load_json(cache_path)
     if c and (time.time()-c.get("ts", 0)) < max_age:
         return c["data"], "ok"
     try:
         import urllib.request
         req = urllib.request.Request(url, headers=headers or {"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=30) as r: d = json.load(r)
-        _save(cache_path, {"ts": time.time(), "data": d})
+        save_json(cache_path, {"ts": time.time(), "data": d})
         return d, "ok"
     except Exception:
         if c: return c["data"], "stale"
@@ -117,10 +125,15 @@ def icon(url):
     os.makedirs(ICON_CACHE, exist_ok=True)
     p = os.path.join(ICON_CACHE, hashlib.sha1(url.encode()).hexdigest()[:16] + ".png")
     if not os.path.exists(p):
+        # A cached file is kept FOREVER, so only a body that really decodes may become one: a
+        # cut-off download (the render deadline firing mid-read) or a 200 that is actually an
+        # error page would otherwise hide that cover or weapon for good.
         try:
             import urllib.request
             req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=30) as r: open(p, "wb").write(r.read())
+            with urllib.request.urlopen(req, timeout=30) as r: data = r.read()
+            Image.open(io.BytesIO(data)).verify()
+            _atomic(p, data)
         except Exception:
             return None
     try:
@@ -163,11 +176,11 @@ def new_canvas(top=(15,20,32), bot=(9,11,18)):
     img.paste(Image.frombytes("RGB", (1, H), bytes(grad)).resize((PANEL_W, H)), (0, 0))
     return img, ImageDraw.Draw(img)
 def header(d, title, title_font=70):
-    """Standard screen header: big title top-left + CPU temp top-right."""
+    """Standard screen header: the big title top-left. The CPU temp top-right is temp_badge.py's
+    overlay (x730-1094, y84-148), so nothing a screen draws may sit in that band."""
     d.text((PAD, 66), title, font=F(FB, title_font), fill=FG)
-    # CPU temp is a live OSD overlay drawn by the lua (consistent across all screens), not baked here.
 
-# ---- internet status (shared: drawn by finish() so EVERY screen shows it) ----
+# ---- internet status, for the offline banner (banner.py) ----
 NET_STATE = DIR + "/net_state.json"
 NETMON_LIVE = DIR + "/screens/net/live.json"   # written every 30s by netmon.service
 NETMON_MAX_AGE = 150            # 5 probe cycles; beyond this netmon is not reporting
@@ -188,12 +201,13 @@ def net_online(ttl=180):
     "No internet connection" across every screen. Change NETMON_OK/the key read below to
     d["raw"] if you want the twitchier per-packet behaviour.
 
-    Falls back to the old cached self-ping when netmon is stopped or its file is stale --
-    otherwise a dead monitor would silently disable the banner everywhere.
+    Falls back to the old cached self-ping when netmon is stopped or its file is stale. Note that
+    WHETHER the banner shows is decided by kiosk.lua's net_watch(), which reads live.json itself
+    and does nothing while it is stale; this function only supplies the banner's text.
     """
-    st = _load(NET_STATE) or {}
+    st = load_json(NET_STATE) or {}
     now = time.time()
-    d = _load(NETMON_LIVE)
+    d = load_json(NETMON_LIVE)
     if d and (now - d.get("t", 0)) < NETMON_MAX_AGE:
         online = d.get("state") in NETMON_OK
         if online:
@@ -205,7 +219,7 @@ def net_online(ttl=180):
         st["checked"] = now
         st["online"] = online
         st["src"] = "netmon"
-        _save(NET_STATE, st)
+        save_json(NET_STATE, st)
         return online, st.get("last_ok")
     # --- netmon not reporting: fall back to the original self-ping ---
     if "online" in st and (now - st.get("checked", 0)) < ttl:
@@ -220,7 +234,7 @@ def net_online(ttl=180):
     st["src"] = "ping"
     if online:
         st["last_ok"] = now
-    _save(NET_STATE, st)
+    save_json(NET_STATE, st)
     return online, st.get("last_ok")
 
 def _fmt_last_online(ts):
@@ -238,14 +252,14 @@ def offline_text(last_ok):
 # (draw_offline_banner(), called by finish()). That was wrong for the same reason the
 # baked-per-screen CPU temp was wrong: only the screen that happens to re-render gets
 # the current state, so during a short outage the banner showed on the active screen
-# and disappeared the moment you switched screens (non-active panels only re-render on
-# the 600 s sweep). It is now ONE bitmap -- banner.py writes banner.bgra and kiosk.lua
-# overlays it as id 2 (under the dim, above the temp badge), so it is instantly correct
-# on all 8 screens and needs no panel re-render at all.
+# and disappeared the moment you switched screens. It is now ONE bitmap -- banner.py
+# writes banner.bgra and kiosk.lua overlays it as id 3 (ABOVE the dim, so it stays at
+# full brightness at night), so it is instantly correct on every screen and needs no
+# panel re-render at all.
 # Screens must still keep bottom content above y=1022, since the overlay covers y1022-1080.
 
 # ---- output ----
-def _atomic(path, data):
+def _atomic(path, data, private=False):
     """Write to a PID-UNIQUE temp file, then rename it into place.
 
     mpv's overlay-add mmaps exactly w*h*stride bytes of the file; if the file is shorter at
@@ -254,10 +268,13 @@ def _atomic(path, data):
     open(...,"wb") (O_TRUNC) can zero the inode writer A has already renamed onto the live
     path -- measured on the Pi: the visible dim.bgra hit 0 bytes, then refilled in ~1 MB steps
     over 30-50 ms. That is why an "atomic" fix at the single-writer level still crashed
-    on fast taps: it was atomic per writer, not across writers."""
+    on fast taps: it was atomic per writer, not across writers.
+
+    private=True creates the temp file 0600, so the file is owner-only from its first byte."""
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        with open(tmp, "wb") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if private else 0o666)
+        with os.fdopen(fd, "wb") as f:
             f.write(data)
         os.replace(tmp, path)
     except BaseException:

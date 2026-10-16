@@ -16,7 +16,7 @@ Coverage caveat, deliberately preserved in the output: a minute with no DNS traf
 carries no evidence either way. Only minutes with >=3 forwards count as observed,
 and uptime must be computed against those -- not against wall-clock.
 """
-import sqlite3, json, os, time, datetime, calendar
+import sqlite3, json, os, time, datetime
 
 DB = "/data/compose/4/etc-pihole/pihole-FTL.db"
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history.json")

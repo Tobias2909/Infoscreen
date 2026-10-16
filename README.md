@@ -4,8 +4,8 @@ An always on information display for a Raspberry Pi. Eight screens take turns on
 a 1920x1080 HDMI touch display while a clip or a still image loops on the right. There is no
 browser and no desktop. One mpv process is the whole display. It plays the media and paints
 everything else as GPU overlays, a Lua script inside mpv picks the screen and routes touches, and
-each screen is a small Python script that draws a bitmap with Pillow. The whole thing idles at a
-few percent of one core, right next to the Pi-hole on the same box.
+each screen is a small Python script that draws a bitmap with Pillow. The whole thing uses under
+ten percent of the Pi's CPU, right next to the Pi-hole on the same box.
 
 This is built for one person and one wall, so the mix of topics follows my own taste. Take the
 parts that suit you and throw the rest away.

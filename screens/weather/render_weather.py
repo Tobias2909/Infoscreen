@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json, urllib.request, datetime, os, sys, time, fcntl, signal
+from zoneinfo import ZoneInfo
 from PIL import Image, ImageDraw, ImageFont
 # One render at a time: a tap storm used to stack instances of this script, and two concurrent
 # writers of one .bgra is what made mpv die with SIGBUS (see _atomic_w). kiosk_common does the
@@ -18,6 +19,7 @@ ROOT=os.path.dirname(os.path.dirname(DIR))  # infoscreen root (shared dim.bgra)
 sys.path.insert(0, ROOT)          # for sundim only. NOT kiosk_common: its import-time
 import sundim                     # _single_instance() would grab this script's own lock
 from sundim import LAT, LON, TZ, LABEL, UA   # file on a second fd and exit(0). See sundim.py.
+TZI=ZoneInfo(TZ)  # the forecast hours are keyed in THIS zone, so "today" and every clock shown must be too
 OUT=DIR+"/panel.png"
 CACHE=DIR+"/weather_cache.json"   # last-good API response + epoch ts
 STATE=DIR+"/fetch_state.json"     # {last_attempt, fail_count} for backoff
@@ -52,7 +54,8 @@ def fetch():
     url=("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
          "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
          "&hourly=temperature_2m,weather_code&timezone=%s&forecast_days=3")%(LAT,LON,TZ)
-    with urllib.request.urlopen(url,timeout=60) as r: return json.load(r)
+    req=urllib.request.Request(url,headers={"User-Agent":UA})   # identify ourselves, like every other fetch
+    with urllib.request.urlopen(req,timeout=60) as r: return json.load(r)
 def _metno_wmo(code):
     # Map met.no symbol_code (e.g. "partlycloudy_day") to the WMO code wmo() expects.
     b=code.replace("_day","").replace("_night","").replace("_polartwilight","")
@@ -72,13 +75,11 @@ def fetch_metno():
     # Returns data in open-meteo SHAPE (current{} + hourly{time[],temperature_2m[],weather_code[]})
     # so every downstream consumer (wmo/hidx/slot) is unchanged. met.no requires a User-Agent;
     # its compact feed has no feels-like, so apparent_temperature falls back to air temp.
-    from zoneinfo import ZoneInfo
     url=("https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=%s&lon=%s")%(LAT,LON)
     req=urllib.request.Request(url,headers={"User-Agent":UA})   # met.no 403s without an identifying UA
     with urllib.request.urlopen(req,timeout=30) as r: j=json.load(r)
     ts=j["properties"]["timeseries"]
-    tz=ZoneInfo(TZ)
-    def loc(t): return datetime.datetime.fromisoformat(t.replace("Z","+00:00")).astimezone(tz)
+    def loc(t): return datetime.datetime.fromisoformat(t.replace("Z","+00:00")).astimezone(TZI)
     def sym(e):
         for k in("next_1_hours","next_6_hours","next_12_hours"):
             s=e["data"].get(k,{}).get("summary",{}).get("symbol_code")
@@ -117,7 +118,7 @@ def update_slots(hourly):
     for i,t in enumerate(times):
         if i<len(ht) and i<len(hc) and ht[i] is not None and hc[i] is not None:
             sc[t]=[ht[i],hc[i]]
-    today=datetime.date.today().isoformat()
+    today=datetime.datetime.now(TZI).date().isoformat()
     sc={k:v for k,v in sc.items() if k[:10]>=today}   # drop hours belonging to days already over
     _save(SLOTS,sc)
     return sc
@@ -216,9 +217,8 @@ def main():
         t=y/H; img.paste(tuple(int(top[i]+(bot[i]-top[i])*t) for i in range(3)),(0,y,PANEL_W,y+1))
     d=ImageDraw.Draw(img); PAD=90
     d.text((PAD,66),LABEL,font=F(FB,70),fill=FG)   # place name from location.json
-    now=datetime.datetime.now().strftime("%a  %d %b")
+    now=datetime.datetime.now(TZI).strftime("%a  %d %b")
     d.text((PAD,160),now,font=F(FR,34),fill=SUB)
-    # CPU temp is a live OSD overlay drawn by the lua (consistent across screens), not baked here.
     if cur:
         temp=round(cur["temperature_2m"]); cond,kind=wmo(cur["weather_code"])
         feels=round(cur["apparent_temperature"]); hum=cur["relative_humidity_2m"]; wind=round(cur["wind_speed_10m"])
@@ -226,7 +226,7 @@ def main():
         icon(d,PANEL_W-260,430,120,kind)
         d.text((PAD,600),cond,font=F(FL,90),fill=ACC)
         d.text((PAD,720),f"Feels like {feels}°     Wind {wind} km/h     Humidity {hum}%",font=F(FR,40),fill=SUB)
-        td=datetime.date.today(); tom=td+datetime.timedelta(days=1)
+        td=datetime.datetime.now(TZI).date(); tom=td+datetime.timedelta(days=1)
         slots=[("Morning","08:00"),("High","MAX"),("Evening","19:00"),("Night","05:00")]  # High=daily max (hottest hour), Night=pre-dawn low
         GUT=170; x0=PAD+GUT; cw=(PANEL_W-x0-PAD)//4
         hy,ty,my=812,895,975
@@ -257,13 +257,12 @@ def main():
             slot(cx,ty,td,hh,26,F(FB,46),FG,-58,10)
             slot(cx,my,tom,hh,18,F(FR,36),SUB,-48,6)
         # Source line (bottom-left): shown ONLY when the primary (open-meteo) is down — otherwise nothing.
-        SRCN={"open-meteo":"open-meteo","met.no":"met.no (backup)"}
         if status=="ok" and src=="met.no":   # primary down, running live on fallback
             d.ellipse([PAD,1031,PAD+18,1049],fill=WARN)
-            ostamp=datetime.datetime.fromtimestamp(om_ok).strftime("%H:%M") if om_ok else "?"
+            ostamp=datetime.datetime.fromtimestamp(om_ok,TZI).strftime("%H:%M") if om_ok else "?"
             d.text((PAD+32,1040),f"Source: met.no (backup) — open-meteo down · last OK {ostamp}",font=F(FR,26),fill=WARN,anchor="lm")
         elif status!="ok" and cts:            # both providers unreachable -> serving local cache (RED). Ping to tell apart net-down vs providers-down.
-            stamp=datetime.datetime.fromtimestamp(cts).strftime("%H:%M")
+            stamp=datetime.datetime.fromtimestamp(cts,TZI).strftime("%H:%M")
             d.ellipse([PAD,1031,PAD+18,1049],fill=ERR)
             if net_up():
                 msg=f"No weather data · both providers unreachable · last update {stamp}"

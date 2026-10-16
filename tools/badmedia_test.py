@@ -66,10 +66,10 @@ stop.set()
 t.join()
 
 try:
-    with open(ROOT + "/media_error.txt") as f:
+    with open(ROOT + "/notice_media.txt") as f:      # what the lua last asked notice.py to draw
         note = f.read().strip()
 except OSError:
-    note = "(no media_error.txt)"
+    note = "(no notice_media.txt)"
 
 print("forced %d bad loads, %d pid samples" % (COUNT, samples[0]))
 print("on-screen notice: %s" % note)
