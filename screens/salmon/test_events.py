@@ -79,6 +79,38 @@ check("colours still parsed",    len(unnamed["colors"]) == 2)
 blank = sp.pick_event(doc(fest=dict(FEST_OK, teams=[{"teamName": "   ", "color": {"r": .5, "g": .5, "b": .5}}])), now)
 check("whitespace name is not a name", blank["teams"][0][0] is None)
 
+# The real shapes, trimmed: currentFest has team ids and colours but no names, festivals.json has
+# the names under the same ids, one block per region with that region's ids and language.
+# The ids are base64, and splatoon3.ink does not always serve every region block: it can carry
+# only JP and AP while currentFest is the US fest.
+import base64
+def b64(s): return base64.b64encode(s.encode()).decode()
+def rec(reg, names, code="X-1"):
+    return {"id": b64("Fest-%s:%s" % (reg, code)), "teams": [
+        {"id": b64("FestTeam-%s:%s:%s" % (reg, code, k)), "teamName": n}
+        for k, n in zip(("Alpha", "Bravo", "Charlie"), names)]}
+def block(*nodes): return {"data": {"festRecords": {"nodes": list(nodes)}}}
+JP = block(rec("JP", ["魔法使い", "ナイト", "忍者"]))
+FESTIVALS = {"JP": JP, "AP": block(rec("AP", ["Wizard", "Knight", "Ninja"])),
+             "US": block(rec("US", [], code="X-0"), rec("US", ["Wiz", "Kni", "Nin"]))}
+US_ID = b64("Fest-US:X-1")
+CUR = dict(FEST_OK, id=US_ID, teams=[
+    {"id": b64("FestTeam-US:X-1:" + k), "color": {"r": .5, "g": .5, "b": .5}} for k in ("Alpha", "Bravo", "Charlie")])
+
+check("own region preferred", sorted(sp.fest_names_from(FESTIVALS, US_ID).values()) == ["Kni", "Nin", "Wiz"])
+looked_up = sp.fest_names_from({"JP": JP, "AP": FESTIVALS["AP"]}, US_ID)
+check("own region missing, AP stands in", sorted(looked_up.values()) == ["Knight", "Ninja", "Wizard"])
+check("JP only as the last resort", sp.fest_names_from({"JP": JP}, US_ID) != {})
+check("unknown fest gives no names", sp.fest_names_from(FESTIVALS, b64("Fest-US:X-9")) == {})
+for bad in (None, [], "x", {"US": None}, {"US": {"data": {"festRecords": {"nodes": [None, 3, {"id": "!!"}]}}}},
+            {"US": block({"id": US_ID, "teams": [{"id": "not base64", "teamName": "A"}, {"teamName": "B"}]})}):
+    check("garbage festivals doc %r" % (bad,), sp.fest_names_from(bad, US_ID) == {})
+looked = sp.pick_event(doc(fest=CUR), now, looked_up)
+check("looked up names land in banner order", [t[0] for t in looked["teams"]] == ["Wizard", "Knight", "Ninja"])
+check("feed name beats looked up name", sp.pick_event(doc(fest=dict(CUR, teams=[
+    dict(CUR["teams"][0], teamName="Feed")])), now, looked_up)["teams"][0][0] == "Feed")
+check("no lookup keeps the swatches", all(t[0] is None for t in sp.pick_event(doc(fest=CUR), now)["teams"]))
+
 # a dark team colour has to be lifted or the name is unreadable on the card
 check("dark colour lifted",   sum(sp.readable((20, 10, 60))) > sum((20, 10, 60)))
 check("bright colour intact", sp.readable((240, 230, 60)) == (240, 230, 60))

@@ -11,25 +11,28 @@ SPECIAL EVENTS come out of the SAME document, so they cost no extra request:
     coopGroupingSchedule.bigRunSchedules.nodes       Big Run
     coopGroupingSchedule.teamContestSchedules.nodes  Eggstra Work
     currentFest                                      Splatfest
+The one exception is the Splatfest team names. currentFest carries the team ids and colours but
+no names, so while a fest is announced the names are looked up once in festivals.json.
 They are announced roughly a week ahead and all three lists are empty most of the time. When one
 is pending the screen grows a banner under the header, drops the "next rotation" row to pay for
 the space, and re-tints the whole panel so the event is obvious from across the room.
 
-Two of those three could not be verified against live data when this was written: bigRunSchedules
-was empty and currentFest was null. Everything below therefore reads through .get() and skips a
-field it does not recognise, because a KeyError here would blank the screen rather than degrade it.
+All of this is read through .get() and a field that is not recognised is skipped, because a
+KeyError here would blank the screen rather than degrade it.
 """
-import datetime
+import base64, datetime, json, time
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # infoscreen root -> import kiosk_common
 MYDIR = os.path.dirname(os.path.abspath(__file__))  # this screen's own dir (private caches/config/output)
-from kiosk_common import (PAD, PANEL_W, H, TZ, F, FB, FR, ACC, FG, SUB, WARN, SALMON, CARD, LINE,
-                          http_json, icon, paste_center, fit_font, wrap, ellip, new_canvas, header, finish)
+from kiosk_common import (PAD, PANEL_W, H, TZ, F, FB, FR, ACC, FG, SUB, WARN, SALMON, CARD, LINE, UA,
+                          http_json, load_json, save_json, icon, paste_center, fit_font, wrap, ellip, new_canvas, header, finish)
 from PIL import Image, ImageDraw, ImageFilter
 from zoneinfo import ZoneInfo
 
 SCHED_URL = "https://splatoon3.ink/data/schedules.json"
 CACHE = MYDIR + "/salmon_cache.json"
+FEST_URL = "https://splatoon3.ink/data/festivals.json"
+FEST_CACHE = MYDIR + "/fest_names_cache.json"
 
 def _dt(s): return datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
 def pick_nodes(nodes):
@@ -75,9 +78,61 @@ def _coop_events(data, now):
                         "title": None, "colors": []})
     return out
 
-def _fest_event(data, now):
+def _region_free(opaque):
+    """The opaque ids are base64 of "Fest-US:JUEA-00108" or "FestTeam-US:JUEA-00108:Alpha". The
+    part after the region is the same in every region, so it is what names are matched on."""
+    try:
+        return base64.b64decode(opaque, validate=True).decode().split(":", 1)[1]
+    except Exception:
+        return None
+
+def fest_names_from(doc, fest_id):
+    """{region free team id: team name} for one fest, out of festivals.json, which lists the fest
+    history per region. The block of currentFest's own region is preferred, but splatoon3.ink
+    does not always publish every block (at times only JP and AP are there), so the same fest in
+    another region stands in. JP only as the very last resort, its
+    names are Japanese and the font has no glyphs for them."""
+    want, found = _region_free(fest_id), {}
+    regions = sorted(doc.items(), key=lambda kv: kv[0] == "JP") if isinstance(doc, dict) else ()
+    for _, region in regions:
+        nodes = (((region or {}).get("data") or {}).get("festRecords") or {}).get("nodes") or []
+        for n in nodes:
+            if not isinstance(n, dict) or not (n.get("id") == fest_id or
+                                               (want and _region_free(n.get("id")) == want)):
+                continue
+            names = {_region_free(t["id"]): t["teamName"].strip() for t in (n.get("teams") or [])
+                     if isinstance(t, dict) and _region_free(t.get("id"))
+                     and isinstance(t.get("teamName"), str) and t["teamName"].strip()}
+            if n["id"] == fest_id and names:
+                return names
+            found = found or names
+    return found
+
+def fest_team_names(data):
+    """Team names for the announced fest, {} when there is none or the lookup failed.
+    festivals.json is ~380 KB, so only the names are kept on disk. They do not change once a fest
+    is announced, so a hit is kept for the whole fest and a miss is retried at most hourly."""
+    f = ((data or {}).get("data") or {}).get("currentFest")
+    fid = f.get("id") if isinstance(f, dict) else None
+    if not isinstance(fid, str):
+        return {}
+    c = load_json(FEST_CACHE)
+    if isinstance(c, dict) and c.get("fest") == fid and isinstance(c.get("names"), dict) \
+            and (c["names"] or time.time() - c.get("ts", 0) < 3600):
+        return c["names"]
+    try:
+        import urllib.request
+        req = urllib.request.Request(FEST_URL, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=30) as r: names = fest_names_from(json.load(r), fid)
+    except Exception:
+        names = {}
+    save_json(FEST_CACHE, {"ts": time.time(), "fest": fid, "names": names})
+    return names
+
+def _fest_event(data, now, names):
     """Splatfest. Not a Salmon Run mode, shown here on purpose. currentFest is null except in the
-    days around a fest, and it carries no stage or weapon kit, so the banner stays text only."""
+    days around a fest, and it carries no stage or weapon kit, so the banner stays text only.
+    names is {region free team id: name} from fest_team_names(), for teams without a teamName."""
     f = ((data or {}).get("data") or {}).get("currentFest")
     if not isinstance(f, dict):
         return None
@@ -95,16 +150,16 @@ def _fest_event(data, now):
         except (KeyError, TypeError, ValueError):
             continue
         colors.append(rgb)
-        name = (t or {}).get("teamName")
+        name = (t or {}).get("teamName") or names.get(_region_free((t or {}).get("id")))
         teams.append((name.strip(), rgb) if isinstance(name, str) and name.strip() else (None, rgb))
     return {"kind": "splatfest", "label": "SPLATFEST", "start": st, "end": en,
             "stage": None, "weapons": [], "title": f.get("title") or "",
             "colors": colors, "teams": teams}
 
-def pick_event(data, now):
+def pick_event(data, now, fest_names=None):
     """The one event worth showing: whichever is running, else whichever starts soonest."""
     evs = _coop_events(data, now)
-    fest = _fest_event(data, now)
+    fest = _fest_event(data, now, fest_names or {})
     if fest:
         evs.append(fest)
     if not evs:
@@ -167,13 +222,16 @@ def tinted_canvas(ev):
                  (630, 780, 265, (255, 150, 30), 0.13)]
     elif kind == "splatfest":                              # the three team colours, three directions
         cols = (ev.get("colors") or [])[:3] or []
-        cols = cols + FEST_FALLBACK[len(cols):]
+        cols = [readable(c) for c in cols + FEST_FALLBACK[len(cols):]]
+        # Team colours can be dark, and the Pi's dim overlay darkens them further, so they are
+        # lifted the same way the names are and painted strongly enough to read from across the
+        # room. The cards on top are opaque, so the glow never sits behind any text.
         # Order matches the order the team names are written in the banner, so the light in each
         # corner belongs to the option under it. First team top left, second rising from the
         # bottom, third top right, which mirrors the first.
-        spots = [(130, -50, 520, cols[0], 0.34),
-                 (PANEL_W//2, H+90, 560, cols[1], 0.30),
-                 (PANEL_W-130, -50, 520, cols[2], 0.34)]
+        spots = [(130, -50, 520, cols[0], 0.75),
+                 (PANEL_W//2, H+90, 560, cols[1], 0.66),
+                 (PANEL_W-130, -50, 520, cols[2], 0.75)]
     if spots:
         img = Image.alpha_composite(img.convert("RGBA"), _glows(img.size, spots)).convert("RGB")
         d = ImageDraw.Draw(img)
@@ -267,7 +325,7 @@ def render():
     # way to be light on them is to poll rarely. 1h = ~24 tiny fetches/day, always current within 1h of a flip.
     data, status = http_json(SCHED_URL, CACHE, max_age=3600)
     now = datetime.datetime.now(datetime.timezone.utc)
-    ev = pick_event(data, now) if data else None
+    ev = pick_event(data, now, fest_team_names(data)) if data else None
     img, d = tinted_canvas(ev)
     header(d, "Salmon Run")
 
