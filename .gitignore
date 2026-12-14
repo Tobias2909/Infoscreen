@@ -16,6 +16,7 @@ screens/news/news_feeds.json
 #      project URL, which is all met.no requires.
 location.json
 contact.txt
+screens/ap/ap_config.json
 
 # ---- resolved-id caches: derived from the watchlist, rebuild themselves on first fetch.
 #      They exist to PIN a fuzzy title->game match, so keep the local copies, just don't
@@ -53,6 +54,9 @@ screens/net/live.json
 screens/net/samples.jsonl
 screens/net/netlog.jsonl
 screens/net/history.json
+screens/ap/ap_live.json
+screens/ap/ap_history.jsonl
+screens/ap/ap_state.json
 
 # ---- big / externally managed ----
 media/
@@ -63,6 +67,7 @@ screens/cal/calendars.json
 screens/cal/google_tasks_oauth.json
 screens/deals/itad_api.json
 screens/pihole/pihole_api.json
+screens/ap/archer_api.json
 
 # ---- python ----
 __pycache__/

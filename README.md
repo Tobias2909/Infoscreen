@@ -34,6 +34,8 @@ release list and the network history are invented.
   through AllKeyShop. Gold marks the lowest price ever and green a normal sale.
 * **Network** uptime and latency of the uplink, with a 30 day strip, the last 24 hours and a list
   of outages.
+* **Access point** load of a TP-Link Archer over the last week, with CPU and RAM, how many devices
+  used which band and who is connected right now under the names from Pi-hole.
 * Tap the left panel for the next screen and the video for the next clip. The screens also cycle
   on their own every 15 minutes, and the next one is rendered before the switch.
 * The brightness follows the sun, worked out from the location and the clock with no sensor.
@@ -51,8 +53,8 @@ Tested on a Raspberry Pi 4 Model B with Raspberry Pi OS Bookworm, Python 3.11, P
 git clone https://github.com/Tobias2909/Infoscreen.git ~/infoscreen
 cd ~/infoscreen
 
-# Pillow and mpv come from the distro. Two screens need three extra packages.
-sudo apt install mpv labwc python3-pil
+# Pillow, mpv and cryptography come from the distro. Two screens need three extra packages.
+sudo apt install mpv labwc python3-pil python3-cryptography
 python3 -m venv --system-site-packages venv
 ./venv/bin/pip install icalendar recurring_ical_events feedparser
 
@@ -77,6 +79,13 @@ repo, but its systemd unit is not, and the interface name `eth2` near the top of
 match your uplink. Without the daemon the screen says the monitor is offline and the rest carries
 on.
 
+The Access point screen reads from `screens/ap/ap_collect.py`, which logs in to the access point
+once per run. Give it its own cron line, every 15 minutes is plenty.
+
+```cron
+7-59/15 * * * * /usr/bin/python3 /home/<user>/infoscreen/screens/ap/ap_collect.py >/dev/null 2>&1
+```
+
 ## Configuration
 
 `screens.conf` lists the screens in order, one per line as `key:script:refresh_seconds`, where 0
@@ -94,6 +103,8 @@ means a screen only renders when you arrive at it. Delete a line to drop a scree
 | `screens/cal/google_tasks_oauth.json` | optional Google Tasks credentials |
 | `screens/deals/itad_api.json` | API key from <https://isthereanydeal.com/apps/my/> |
 | `screens/pihole/pihole_api.json` | Pi-hole app password |
+| `screens/ap/archer_api.json` | `host` and `password` of the access point web login. Secret, so `chmod 600` |
+| `screens/ap/ap_config.json` | where `pihole.toml` lives, for the device names |
 
 Only `screens.conf` is tracked. Every file in the table is ignored by git because it is either a
 secret or a personal choice. Where an `.example` twin exists, copy it and edit it.
