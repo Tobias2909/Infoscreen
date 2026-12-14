@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""ACCESS POINT screen: CPU and RAM of a TP-Link Archer over the last 7 days, how many devices
-sat on which band, and who is connected right now.
+"""ACCESS POINT screen: CPU and RAM of a TP-Link Archer, each as a big number with its own 7-day
+strip, and who is connected right now, with how often each dual-band client sat on 5 GHz.
+
+Built to be read at a glance on a 7" panel that shows 1920x1080 at about half size, so nothing
+meant to be read is smaller than 28 px. Small print is gone on purpose: uplink speed, channel
+changes and a stalled collector only appear, as one warning line, when there is something to say.
 
 Draws only what ap_collect.py (cron, every 15 min) left in this directory. It never talks to the
 access point itself, so a render is cheap and can never trip the router's login lock:
   ap_live.json       latest snapshot      ap_history.jsonl   one line per reading, 7 days
   ap_state.json      why the collector failed last, if it did
 
-Device NAMES come from Pi-hole's static DHCP leases, matched by IP address, because the names
-the access point shows are whatever the client announced, often just its OS or model. The path of pihole.toml is machine-local, see ap_config.example.json. No
-reservation for an address = the access point's name.
+Device NAMES come from Pi-hole's static DHCP leases, matched by IP address, because the names the
+access point shows are whatever the client announced, often just its OS or model. The path of
+pihole.toml is machine-local, see ap_config.example.json. No reservation for an address = the
+access point's name.
 
 Preview: WK_PNG=1 python3 screens/ap/ap_panel.py
 """
-import datetime, json, math, os, re, sys, time, tomllib
+import datetime, json, os, re, sys, time, tomllib
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from zoneinfo import ZoneInfo
-from kiosk_common import (H, PANEL_W, PAD, ACC, FG, SUB, WARN, ERR, SALMON, CARD, LINE,
-                          FB, FR, F, TZ, load_json, new_canvas, header, finish, ellip)
+from kiosk_common import (PANEL_W, PAD, ACC, FG, SUB, WARN, ERR, SALMON, LINE,
+                          FB, FR, F, TZ, load_json, new_canvas, header, finish, ellip, fit_font)
 
 MYDIR = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.join(MYDIR, "ap_live.json")
@@ -33,12 +38,21 @@ GAP = 40 * 60          # readings further apart than this break the line instead
 STALE = 40 * 60        # two missed 15-minute runs plus a margin
 GREEN = (120, 220, 150)
 RAMC = (190, 150, 255)
+CPU_FILL = (22, 52, 72)
 RAM_FILL = (52, 42, 80)
 GRAPH_BG = (18, 22, 32)
 BAND_COL = {"5G": ACC, "6G": GREEN, "2.4G": SALMON, "wired": SUB, "other": SUB}
-BAND_TXT = {"5G": "5 GHz", "6G": "6 GHz", "2.4G": "2.4 GHz", "wired": "LAN", "other": "?"}
 BAND_ORDER = {"6G": 0, "5G": 1, "2.4G": 2, "other": 3, "wired": 4}
 WIFI = ("2.4G", "5G", "6G")
+
+# layout (panel pixels; the glass shows them at about 0.53x)
+ROW_Y = (170, 320)               # CPU row, RAM row
+STRIP_X = PAD + 330              # the 7-day strips start right of the big numbers
+STRIP_W = CW - 330
+STRIP_H = 124
+LIST_Y = 520                     # device list, pushed down by ALERT_H when a warning line shows
+ALERT_H = 46
+LIST_END = 1010                  # last pixel a row may reach; the offline banner owns y >= 1022
 
 IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
 MAC = re.compile(r"([0-9A-Fa-f*]{2}[:-]){5}[0-9A-Fa-f*]{2}")
@@ -168,69 +182,28 @@ def reason_text(state):
 
 
 # ---- drawing ----------------------------------------------------------------------------------------
-def bars(d, x, y, dbm):
-    """Four signal bars, 25 px wide."""
+def bars(d, x, y, dbm, s=1.1):
+    """Four signal bars with their bottom at y, about 40*s px wide."""
     n = 0 if dbm is None else 4 if dbm >= -50 else 3 if dbm >= -60 else 2 if dbm >= -70 else 1
     col = GREEN if n >= 3 else WARN if n == 2 else ERR
     for i in range(4):
-        hgt = 7 + i * 5
-        d.rectangle([x + i * 7, y + 22 - hgt, x + i * 7 + 4, y + 22], fill=col if i < n else LINE)
+        hgt = (10 + i * 7) * s
+        d.rectangle([x + i * 10 * s, y - hgt, x + i * 10 * s + 6 * s, y], fill=col if i < n else LINE)
 
 
-def chip(d, x, y, band, w=92):
-    col = BAND_COL.get(band, SUB)
-    d.rounded_rectangle([x, y, x + w, y + 30], 15, fill=CARD, outline=col, width=2)
-    d.text((x + w / 2, y + 15), BAND_TXT.get(band, band), font=F(FB, 17), fill=col, anchor="mm")
-
-
-def legend(d, y, items):
-    lx = PANEL_W - PAD
-    for txt, col in reversed(items):
-        w = d.textlength(txt, font=F(FR, 22))
-        d.text((lx - w, y), txt, font=F(FR, 22), fill=col)
-        d.rectangle([lx - w - 26, y + 6, lx - w - 10, y + 18], fill=col)
-        lx -= w + 46
-
-
-def tiles(d, live, hist, now):
-    y, tw = 168, CW / 3
-    short = span_label(hist, now)[0]
-    cpus = [s["cpu"] for s in hist if isinstance(s.get("cpu"), (int, float))]
-    mems = [s["mem"] for s in hist if isinstance(s.get("mem"), (int, float))]
-    devs = live.get("devices") or []
-    cnt = {b: sum(1 for x in devs if x.get("band") == b) for b in BAND_COL}
-    wifi = ["%d × %s" % (cnt[b], b[:-1]) for b in WIFI if cnt[b]]
-    if wifi:
-        wifi[-1] += " GHz"
-    parts = wifi + (["%d LAN" % cnt["wired"]] if cnt["wired"] else []) + (["%d other" % cnt["other"]] if cnt["other"] else [])
-    cpu = live.get("cpu")
-    rows = [
-        ("CPU", pct(cpu), "%s avg %s · peak %s" % (short, pct(sum(cpus) / len(cpus)), pct(max(cpus))) if cpus else "",
-         WARN if cpu is not None and cpu >= 0.8 else ACC),
-        ("RAM", pct(live.get("mem")), "%s range %s – %s" % (short, pct(min(mems)), pct(max(mems))) if mems else "", RAMC),
-        ("Devices", str(len(devs)), " · ".join(parts), FG),
-    ]
-    for i, (lbl, val, sub, col) in enumerate(rows):
-        x = PAD + i * tw
-        d.text((x, y), lbl, font=F(FR, 26), fill=SUB)
-        d.text((x, y + 32), val, font=F(FB, 64), fill=col)
-        d.text((x, y + 108), ellip(d, sub, F(FR, 21), tw - 16), font=F(FR, 21), fill=SUB)
-
-
-def day_grid(d, y0, y1, now, labels=True):
+def midnights(now):
+    """Local midnights inside the 7-day window, plus the window edges, oldest first."""
     start = now - SPAN
     day = datetime.datetime.fromtimestamp(start, ZI).replace(hour=0, minute=0, second=0, microsecond=0)
-
-    def X(t):
-        return PAD + (min(max(t, start), now) - start) / SPAN * CW
+    out = []
     while day.timestamp() < now:
-        nxt = day + datetime.timedelta(days=1)   # wall-clock arithmetic: next midnight even across DST
-        a, b = X(day.timestamp()), X(nxt.timestamp())
-        if day.timestamp() > start:
-            d.line([a, y0, a, y1], fill=LINE, width=1)
-        if labels and b - a > 60:
-            d.text(((a + b) / 2, y1 + 6), day.strftime("%a"), font=F(FR, 20), fill=SUB, anchor="ma")
-        day = nxt
+        out.append(day)
+        day += datetime.timedelta(days=1)   # wall-clock arithmetic: next midnight even across DST
+    return out
+
+
+def sx(t, now):
+    return STRIP_X + (min(max(t, now - SPAN), now) - (now - SPAN)) / SPAN * STRIP_W
 
 
 def segments(hist):
@@ -243,137 +216,108 @@ def segments(hist):
     return out + ([seg] if seg else [])
 
 
-def cpu_ram_graph(d, hist, now, y=352, gh=140):
-    d.text((PAD, y - 34), "CPU and RAM · last 7 days", font=F(FR, 24), fill=SUB)
-    legend(d, y - 32, [("CPU", ACC), ("RAM", RAMC)])
-    d.rounded_rectangle([PAD, y, PAD + CW, y + gh], 6, fill=GRAPH_BG)
-    d.line([PAD + 4, y + gh / 2, PAD + CW - 4, y + gh / 2], fill=(30, 36, 48), width=1)
-    day_grid(d, y, y + gh, now)
-    start, base = now - SPAN, y + gh - 2
-
-    def pts(seg, k):
-        return [(PAD + (s["t"] - start) / SPAN * CW, base - max(0.0, min(1.0, s[k])) * (gh - 4))
-                for s in seg if isinstance(s.get(k), (int, float))]
+def strip(d, y, key, col, fill, hist, now, label):
+    """One metric over 7 days. CPU is scaled to its own peak (at least 25 %) so a few percent still
+    show a shape; RAM keeps 0..100 % because its level, not its wiggle, is the news."""
+    top, bot = y + 4, y + 4 + STRIP_H
+    d.rounded_rectangle([STRIP_X, top, STRIP_X + STRIP_W, bot], 8, fill=GRAPH_BG)
+    for m in midnights(now)[1:]:
+        x = sx(m.timestamp(), now)
+        d.line([x, top + 4, x, bot - 4], fill=LINE, width=1)
+    vals = [s[key] for s in hist if isinstance(s.get(key), (int, float))]
+    scale = min(1.0, max(0.25, max(vals) * 1.15)) if key == "cpu" and vals else 1.0
+    base, h = bot - 4, STRIP_H - 10
     for seg in segments(hist):
-        ram, cpu = pts(seg, "mem"), pts(seg, "cpu")
-        for line, col, fill in ((ram, RAMC, RAM_FILL), (cpu, ACC, None)):
-            if len(line) >= 2:
-                if fill:
-                    d.polygon(line + [(line[-1][0], base), (line[0][0], base)], fill=fill)
-                d.line(line, fill=col, width=2)
-            elif line:
-                x0, y0 = line[0]
-                d.ellipse([x0 - 2, y0 - 2, x0 + 2, y0 + 2], fill=col)
-    d.text((PAD + 10, y + 6), "100 %", font=F(FR, 18), fill=SUB)
-    d.text((PAD + 10, y + gh / 2 - 22), "50 %", font=F(FR, 18), fill=SUB)
+        pts = [(sx(s["t"], now), base - max(0.0, min(1.0, s[key] / scale)) * h)
+               for s in seg if isinstance(s.get(key), (int, float))]
+        if len(pts) >= 2:
+            d.polygon(pts + [(pts[-1][0], base), (pts[0][0], base)], fill=fill)
+            d.line(pts, fill=col, width=4, joint="curve")
+        elif pts:
+            x0, y0 = pts[0]
+            d.ellipse([x0 - 4, y0 - 4, x0 + 4, y0 + 4], fill=col)
+    if label:   # on a small plate, so a spike under it cannot eat the text
+        w = d.textlength(label, font=F(FR, 28))
+        d.rounded_rectangle([STRIP_X + STRIP_W - w - 22, top + 6, STRIP_X + STRIP_W - 6, top + 44], 6, fill=GRAPH_BG)
+        d.text((STRIP_X + STRIP_W - 14, top + 10), label, font=F(FR, 28), fill=SUB, anchor="ra")
 
 
-def device_history(d, hist, now, y=572, gh=64):
-    d.text((PAD, y - 34), "Devices online · last 7 days", font=F(FR, 24), fill=SUB)
-    bands = [b for b in ("2.4G", "5G", "6G", "wired") if b != "6G" or any(
-        x[1] == "6G" for s in hist for x in s.get("dev") or [] if len(x) > 1)]
-    legend(d, y - 32, [(BAND_TXT[b], BAND_COL[b]) for b in bands])
-    d.rounded_rectangle([PAD, y, PAD + CW, y + gh], 6, fill=GRAPH_BG)
-    start, cols = now - SPAN, 168
-    buckets = [[] for _ in range(cols)]
-    for s in hist:
-        i = int((s["t"] - start) // 3600)
-        if 0 <= i < cols:
-            buckets[i].append(s)
-    avgs = []
-    for b in buckets:          # mean count per band over the readings of that hour
-        avgs.append({k: sum(sum(1 for x in s.get("dev") or [] if len(x) > 1 and x[1] == k) for s in b) / len(b)
-                     for k in bands} if b else None)
-    top = max([5] + [sum(a.values()) + 1 for a in avgs if a])
-    cw = CW / cols
-    for i, a in enumerate(avgs):
-        if not a:
-            continue
-        yy = y + gh - 2
-        for k in bands:
-            hgt = a[k] / top * (gh - 6)
-            if hgt >= 0.5:
-                d.rectangle([PAD + i * cw + 1, yy - hgt, PAD + (i + 1) * cw - 1, yy], fill=BAND_COL[k])
-                yy -= hgt
-    day_grid(d, y, y + gh, now, labels=False)
+def metric_rows(d, live, hist, now):
+    young = span_label(hist, now)[0]
+    young = "" if young == "7 d" else " · " + young
+    cpus = [s["cpu"] for s in hist if isinstance(s.get("cpu"), (int, float))]
+    mems = [s["mem"] for s in hist if isinstance(s.get("mem"), (int, float))]
+    rows = (("CPU", "cpu", ACC, CPU_FILL, "peak %s%s" % (pct(max(cpus)), young) if cpus else ""),
+            ("RAM", "mem", RAMC, RAM_FILL, "%d – %s%s" % (round(min(mems) * 100), pct(max(mems)), young) if mems else ""))
+    for y, (lbl, key, col, fill, label) in zip(ROW_Y, rows):
+        d.text((PAD, y), lbl, font=F(FR, 32), fill=SUB)
+        val = pct(live.get(key))
+        cpu_hot = key == "cpu" and (live.get(key) or 0) >= 0.8
+        d.text((PAD - 4, y + 30), val, font=fit_font(d, val, FB, 96, 60, STRIP_X - PAD - 24),
+               fill=WARN if cpu_hot else col)
+        strip(d, y, key, col, fill, hist, now, label)
+    ms = midnights(now)
+    for a, b in zip(ms, ms[1:] + [None]):
+        xa = sx(a.timestamp(), now)
+        xb = sx(b.timestamp(), now) if b else STRIP_X + STRIP_W
+        if xb - xa > 70:
+            d.text(((xa + xb) / 2, ROW_Y[1] + 4 + STRIP_H + 10), a.strftime("%a"), font=F(FR, 28), fill=SUB, anchor="ma")
 
 
-def share_line(d, hist, names, y=652):
-    rows = band_share(hist)
-    if not rows:
-        return
-    lbl = "on 5 GHz this week"
-    x, right = PAD, PAD + CW
-    d.text((x, y), lbl, font=F(FR, 22), fill=SUB)
-    x += d.textlength(lbl, font=F(FR, 22)) + 22
-    for key, name, f in rows:
-        nm, val = nice(names.get(key) or name or key), "%d %%" % round(f * 100)
-        w = d.textlength(nm, font=F(FR, 22)) + 8 + d.textlength(val, font=F(FB, 22))
-        if x + w > right:
-            continue           # sorted worst first, so the ones dropped are the healthy ones
-        col = ACC if f >= 0.8 else WARN if f >= 0.3 else ERR
-        d.text((x, y), nm, font=F(FR, 22), fill=FG)
-        d.text((x + w - d.textlength(val, font=F(FB, 22)), y), val, font=F(FB, 22), fill=col)
-        x += w + 26
+def alerts(live, hist, state, now):
+    """(text, colour) of the one warning line, or None when everything is as it should be."""
+    parts, col = [], WARN
+    age = now - live["t"]
+    if age > STALE:
+        parts.append("no reading for %s · %s" % (dur(age), reason_text(state)))
+    wan = next((p for p in live.get("ports") or [] if p.get("wan")), None)
+    if wan and not wan.get("up"):
+        parts.append("Pi link down")
+        col = ERR
+    elif wan and wan.get("speed", 0) < 1000:
+        parts.append("Pi link only " + link_text(wan["speed"]))
+    n = channel_changes(hist)
+    if n:
+        parts.append("channel changed %d× in %s" % (n, span_label(hist, now)[1] or "the last hour"))
+    return (" · ".join(parts), col) if parts else None
 
 
-def device_grid(d, live, names, title, y=712):
+def device_list(d, live, names, hist, y0, stale):
     devs = sorted(live.get("devices") or [], key=lambda x: (
         BAND_ORDER.get(x.get("band"), 3), nice(names.get(x.get("ip")) or x.get("name") or x.get("key", "")).lower()))
-    rows = min(5, max(4, math.ceil(len(devs) / 2)))
-    shown = devs[:rows * 2]
-    hidden = len(devs) - len(shown)
-    d.text((PAD, y), title + (" · %d more not shown" % hidden if hidden else ""), font=F(FB, 34), fill=FG)
     if not devs:
-        d.text((PAD, y + 56), "no device connected", font=F(FR, 26), fill=SUB)
+        d.text((PAD, y0), "No device connected", font=F(FR, 40), fill=SUB)
         return
-    step, fs = (44, 28) if rows == 4 else (38, 26)
-    colw = CW / 2
-    for i, x in enumerate(shown):
-        cx = PAD + (i // rows) * colw
-        ry = y + 52 + (i % rows) * step
+
+    def fits(step, fs):
+        return int((LIST_END - y0 - fs - 8) // step) + 1
+    # roomy, then tighter rows at the same size, and only then smaller type
+    for step, fs in ((60, 40), (54, 40), (48, 34)):
+        n = fits(step, fs)
+        if len(devs) <= n:
+            break
+    more = len(devs) - n + 1 if len(devs) > n else 0
+    shares = {k: s for k, _, s in band_share(hist)}
+    small = 30 if fs == 40 else 26
+    for i, x in enumerate(devs[:n - 1] if more else devs):
+        ry = y0 + i * step
         band = x.get("band", "other")
-        chip(d, cx, ry + 2, band)
+        d.ellipse([PAD, ry + fs * 0.33, PAD + 20, ry + fs * 0.33 + 20], fill=BAND_COL.get(band, SUB))
+        right = PAD + CW - 90
+        sh = shares.get(x.get("key"))
+        if sh is not None:
+            txt = "%d %% on 5 GHz" % round(sh * 100)
+            d.text((PAD + 830, ry + fs * 0.15), txt, font=F(FR, small), fill=ACC if sh >= 0.8 else WARN if sh >= 0.3 else ERR,
+                   anchor="ra")
+            right = PAD + 830 - d.textlength(txt, font=F(FR, small)) - 24
         name = nice(names.get(x.get("ip")) or x.get("name") or x.get("key", "?"))
-        d.text((cx + 100, ry), ellip(d, name, F(FR, fs), colw - 230), font=F(FR, fs), fill=FG)
+        d.text((PAD + 36, ry), ellip(d, name, F(FR, fs), right - PAD - 36), font=F(FR, fs), fill=SUB if stale else FG)
         if band in WIFI:
-            sig = x.get("sig")
-            bars(d, cx + colw - 120, ry + 6, sig)
-            d.text((cx + colw - 20, ry + 4), "%d" % sig if sig is not None else "—", font=F(FR, 24), fill=SUB, anchor="ra")
-
-
-def footer(d, live, hist, state, now):
-    fy = H - 100
-    d.line([PAD, fy - 14, PANEL_W - PAD, fy - 14], fill=LINE, width=1)
-    if not live:
-        return          # the body already says why there is nothing
-    left = ""
-    if live:
-        wan = next((p for p in live.get("ports") or [] if p.get("wan")), None)
-        model = re.sub(r"^Archer\s+", "", live.get("model") or "")
-        parts = []
-        if wan:
-            parts.append("Pi link " + link_text(wan["speed"] if wan.get("up") else 0))
-        if model or live.get("fw"):
-            parts.append(" ".join(p for p in (model, "fw " + live["fw"] if live.get("fw") else "") if p))
-        left = " · ".join(parts)
-        col = SUB if not wan or (wan.get("up") and wan.get("speed", 0) >= 1000) else WARN if wan.get("up") else ERR
-        d.text((PAD, fy), left, font=F(FR, 22), fill=SUB)
-        if wan and col != SUB:   # only the link part changes colour
-            d.text((PAD, fy), "Pi link " + link_text(wan["speed"] if wan.get("up") else 0), font=F(FR, 22), fill=col)
-    maxw = CW - (d.textlength(left, font=F(FR, 22)) + 40 if left else 0)
-    age = now - live["t"] if live else None
-    if age is None or age > STALE:
-        txt = ("no reading for %s · " % dur(age) if age is not None else "") + reason_text(state)
-        col = WARN
-    else:
-        long = span_label(hist, now)[1]
-        n = channel_changes(hist)
-        txt = "channel %s and %s" % (live.get("ch24") or "?", live.get("ch5") or "?")
-        if long:
-            txt += " · " + ("changed %d× in %s" % (n, long) if n else "no change in " + long)
-        col = SUB
-    d.text((PANEL_W - PAD, fy), ellip(d, txt, F(FR, 22), maxw), font=F(FR, 22), fill=col, anchor="ra")
+            bars(d, PAD + CW - 46 * (fs / 40), ry + fs * 0.95, x.get("sig"), 1.1 * fs / 40)
+        else:
+            d.text((PAD + CW, ry + fs * 0.15), "LAN", font=F(FB, small - 2), fill=SUB, anchor="ra")
+    if more:
+        d.text((PAD + 36, y0 + (n - 1) * step), "+ %d more" % more, font=F(FR, fs), fill=SUB)
 
 
 def render(now=None):
@@ -386,19 +330,20 @@ def render(now=None):
     img, d = new_canvas()
     header(d, "Access point")
     if not live:
-        d.text((PAD, 200), "No reading yet", font=F(FB, 44), fill=FG)
-        d.text((PAD, 270), "ap_collect.py reads the access point every 15 minutes.", font=F(FR, 26), fill=SUB)
-        d.text((PAD, 310), ellip(d, reason_text(state) if state.get("error") else "Waiting for its first run.",
-                                 F(FR, 26), CW), font=F(FR, 26), fill=WARN if state.get("error") else SUB)
-    else:
-        tiles(d, live, hist, now)
-        cpu_ram_graph(d, hist, now)
-        device_history(d, hist, now)
-        share_line(d, hist, names)
-        title = "Connected now" if now - live["t"] <= STALE else \
-            "Connected at " + datetime.datetime.fromtimestamp(live["t"], ZI).strftime("%H:%M")
-        device_grid(d, live, names, title)
-    footer(d, live, hist, state, now)
+        d.text((PAD, 200), "No reading yet", font=F(FB, 56), fill=FG)
+        d.text((PAD, 290), "The collector reads the access point", font=F(FR, 34), fill=SUB)
+        d.text((PAD, 336), "every 15 minutes.", font=F(FR, 34), fill=SUB)
+        if state.get("error"):
+            d.text((PAD, 410), ellip(d, reason_text(state), F(FR, 34), CW), font=F(FR, 34), fill=WARN)
+        return img
+    metric_rows(d, live, hist, now)
+    y0 = LIST_Y
+    al = alerts(live, hist, state, now)
+    if al:
+        txt, col = al
+        d.text((PAD, LIST_Y - 8), ellip(d, txt, F(FR, 30), CW), font=F(FR, 30), fill=col)
+        y0 += ALERT_H
+    device_list(d, live, names, hist, y0, now - live["t"] > STALE)
     return img
 
 

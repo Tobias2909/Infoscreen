@@ -34,8 +34,8 @@ release list and the network history are invented.
   through AllKeyShop. Gold marks the lowest price ever and green a normal sale.
 * **Network** uptime and latency of the uplink, with a 30 day strip, the last 24 hours and a list
   of outages.
-* **Access point** load of a TP-Link Archer over the last week, with CPU and RAM, how many devices
-  used which band and who is connected right now under the names from Pi-hole.
+* **Access point** load of a TP-Link Archer over the last week, with CPU and RAM, who is connected
+  right now under the names from Pi-hole and how often each device was on 5 GHz.
 * Tap the left panel for the next screen and the video for the next clip. The screens also cycle
   on their own every 15 minutes, and the next one is rendered before the switch.
 * The brightness follows the sun, worked out from the location and the clock with no sensor.

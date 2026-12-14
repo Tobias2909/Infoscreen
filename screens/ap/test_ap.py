@@ -4,8 +4,10 @@
    2. the login gate: a wrong password stops all logins until the secret file changes, a lock
       answer stops them for LOCK_BACKOFF, someone on the web page only costs one run
    3. history trimming
-   4. renders: full week, young collector, 12 devices, stale data, no data at all; none of them
-      may draw over the offline banner strip at the bottom
+   4. the warning line: silent when all is well, and it names a slow uplink, a channel change and
+      a stalled collector
+   5. renders: full week, young collector, 12 devices with and without a warning, stale data, no
+      data at all; none of them may draw over the offline banner strip at the bottom
 
 Never talks to an access point (archer.Archer is replaced) and never touches the live files:
 every path is pointed into a temp dir. Renders land in /tmp/ap_test_*.png for a look.
@@ -121,7 +123,7 @@ col.append_history({"t": now + 1}, now + 1)
 check(len(open(col.HIST).readlines()) == n + 1, "no rewrite while the oldest line is inside the window")
 
 # ---------- 4. renders ----------
-def synth(days, ndev, missing=()):
+def synth(days, ndev, missing=(), chswitch=True, wan=1000):
     rnd = random.Random(3)
     devs = [("192.0.2.2", "phone")] + [("192.0.2.%d" % (10 + i), "Device_%d" % i) for i in range(ndev - 1)]
     lines, t = [], now - int(days * 86400)
@@ -130,14 +132,14 @@ def synth(days, ndev, missing=()):
             dev = [[ip, "wired" if i == ndev - 1 else ("5G" if (i % 3 == 0 and rnd.random() < 0.6) else "2.4G"),
                     -40 - i, nm] for i, (ip, nm) in enumerate(devs)]
             lines.append({"t": t, "cpu": 0.03 + rnd.random() * 0.1, "mem": 0.47 + rnd.random() * 0.03,
-                          "ch": ["9", "36" if t < now - 86400 else "44"], "wan": 1000, "dev": dev})
+                          "ch": ["9", "36" if chswitch and t < now - 86400 else "44"], "wan": wan, "dev": dev})
         t += 900
     with open(pan.HIST, "w") as f:
         f.writelines(json.dumps(l) + "\n" for l in lines)
     last = lines[-1]
     kc.save_json(pan.LIVE, {"t": last["t"], "cpu": last["cpu"], "mem": last["mem"], "ch24": "9", "ch5": "44",
                             "model": "Archer AX53", "fw": "1.7.1",
-                            "ports": [{"name": "wan", "up": True, "speed": 1000, "wan": True}],
+                            "ports": [{"name": "wan", "up": wan > 0, "speed": wan, "wan": True}],
                             "devices": [{"key": ip, "ip": ip, "name": nm, "band": b, "sig": s if b != "wired" else None}
                                         for ip, b, s, nm in last["dev"]]})
 
@@ -149,7 +151,15 @@ def render(tag, at=None):
     check(img.crop((0, 1022, kc.CROP_W, kc.H)).tobytes() == bottom, tag + ": drew over the banner strip")
     return img
 
+def alert(at=None):
+    a = pan.alerts(kc.load_json(pan.LIVE), pan.read_history(at or now), kc.load_json(pan.STATE, {}) or {}, at or now)
+    return a[0] if a else None
+
+synth(7, 8, missing=[(now - 3 * 86400, now - 3 * 86400 + 5 * 3600)], chswitch=False)
+check(alert() is None, "warning line must stay away when all is well: %r" % alert())
+render("week_quiet")
 synth(7, 8, missing=[(now - 3 * 86400, now - 3 * 86400 + 5 * 3600)])
+check(alert() == "channel changed 1× in 7 days", alert())
 render("week")
 check(pan.channel_changes(pan.read_history(now)) == 1, "channel change count")
 check(pan.span_label(pan.read_history(now), now) == ("7 d", "7 days"), "span label")
@@ -159,8 +169,15 @@ check(pan.span_label(pan.read_history(now), now) == ("7 h", "7 hours"), pan.span
 synth(0.005, 8)                  # a single reading, 7 minutes old
 check(pan.span_label(pan.read_history(now), now) == ("<1 h", ""), "first hour label")
 render("first_hour")
-synth(2, 12)
+synth(2, 12, chswitch=False)
 render("many")
+synth(2, 12, wan=100)
+check(alert() == "Pi link only 100 Mbit/s · channel changed 1× in 2 days", alert())
+render("many_alert")
+synth(2, 8, chswitch=False, wan=0)
+check(alert() == "Pi link down", alert())
+synth(2, 12)
+check(alert(now + 3 * 3600).startswith("no reading for 3 h 00 · collector not running"), alert(now + 3 * 3600))
 render("stale", at=now + 3 * 3600)
 kc.save_json(pan.STATE, {"error": "locked", "blocked_until": now + 3600})
 render("stale_locked", at=now + 3 * 3600)
