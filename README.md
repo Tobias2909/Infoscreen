@@ -1,6 +1,6 @@
 # Infoscreen
 
-An always on information display for a Raspberry Pi. Eight screens take turns on the left side of
+An always on information display for a Raspberry Pi. Nine screens take turns on the left side of
 a 1920x1080 HDMI touch display while a clip or a still image loops on the right. There is no
 browser and no desktop. One mpv process is the whole display. It plays the media and paints
 everything else as GPU overlays, a Lua script inside mpv picks the screen and routes touches, and
@@ -10,10 +10,10 @@ ten percent of the Pi's CPU, right next to the Pi-hole on the same box.
 This is built for one person and one wall, so the mix of topics follows my own taste. Take the
 parts that suit you and throw the rest away.
 
-![All eight screens](docs/screenshots/overview.png)
+![All nine screens](docs/screenshots/overview.png)
 
 The screenshot was taken from a copy filled with example configuration, so the calendar, the
-release list and the network history are invented.
+release list, the network history and the devices on the access point are invented.
 
 ## Features
 

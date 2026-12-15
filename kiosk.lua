@@ -334,12 +334,12 @@ end)
 mp.add_periodic_timer(30, add_overlay)         -- cheap GPU repaint; picks up freshly-rendered panels within 30s
 mp.add_periodic_timer(60, rescan)              -- so a fixed/broken playlist entry shows up (or clears) within a minute, not only on the next media change
 mp.add_periodic_timer(2100, next_media)        -- media auto-rotate (35 min); tap-media just changes it early
-mp.add_periodic_timer(900, auto_cycle)         -- auto-cycle screens (15 min; 8 screens = full loop every 2 h); order/wrap from screens.conf so new screens join automatically
+mp.add_periodic_timer(900, auto_cycle)         -- auto-cycle screens (15 min; 9 screens = full loop every 2 h 15 min); order/wrap from screens.conf so new screens join automatically
 rescan()                                       -- name a broken playlist entry immediately, without waiting for the first media change
 
 -- ---- offline-banner watcher: show/hide the banner OVERLAY from netmon's state ----
 -- The banner is an overlay (banner.py -> banner.bgra), not baked into panel.bgra, so a
--- state flip needs NO panel re-render: it appears on all 8 screens at once and survives
+-- state flip needs NO panel re-render: it appears on every screen at once and survives
 -- screen switches. Baking it was the bug -- only the screen that happened to re-render
 -- carried it, so switching screens mid-outage made the banner disappear.
 local NETLIVE = DIR .. "/screens/net/live.json"     -- written every 30 s by netmon.service
